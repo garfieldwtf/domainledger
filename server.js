@@ -12,6 +12,8 @@ const scryptAsync = promisify(scrypt);
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 5;
+const USERNAME_PATTERN = /^[a-z0-9][a-z0-9._-]{2,31}$/;
+const GROUP_NAME_MAX_LENGTH = 50;
 const MIME_TYPES = {
   ".css": "text/css; charset=utf-8",
   ".html": "text/html; charset=utf-8",
@@ -23,6 +25,8 @@ const MIME_TYPES = {
 function defaultData() {
   return {
     domains: [],
+    groups: [],
+    users: [],
     settings: {
       reminders: DEFAULT_REMINDERS,
       currency: "USD",
@@ -44,6 +48,32 @@ function defaultData() {
     },
     history: [],
   };
+}
+
+function normalizeUsername(value) {
+  if (typeof value !== "string") throw new Error("Enter a username.");
+  const username = value.trim().toLowerCase();
+  if (!USERNAME_PATTERN.test(username)) {
+    throw new Error("Usernames must be 3–32 characters: letters, numbers, dot, underscore, or hyphen.");
+  }
+  return username;
+}
+
+function normalizeGroupName(value) {
+  const name = typeof value === "string" ? value.trim() : "";
+  if (!name || name.length > GROUP_NAME_MAX_LENGTH) {
+    throw new Error(`Group names must be 1–${GROUP_NAME_MAX_LENGTH} characters.`);
+  }
+  return name;
+}
+
+async function createPasswordRecord(password) {
+  if (typeof password !== "string" || password.length < 14 || password.length > 1024) {
+    throw new Error("Passwords must be between 14 and 1024 characters.");
+  }
+  const salt = randomBytes(16);
+  const hash = await scryptAsync(password, salt, 64);
+  return { passwordSalt: salt.toString("base64"), passwordHash: hash.toString("base64") };
 }
 
 function normalizeDomain(value) {
@@ -121,14 +151,15 @@ function createApplication({
   if (!authUsername || authUsername.length > 128) {
     throw new Error("APP_USERNAME must contain 1 to 128 characters.");
   }
+  const bootstrapUsername = normalizeUsername(authUsername);
   const dataPath = path.join(dataDir, "tracker.json");
-  const passwordSalt = randomBytes(16);
+  const bootstrapPasswordSalt = randomBytes(16);
   const sessions = new Map();
   const loginAttempts = new Map();
   const loginInFlight = new Set();
   let data;
   let saveChain = Promise.resolve();
-  let passwordHash;
+  let bootstrapPasswordHash;
 
   function getCookie(request, name) {
     const cookieHeader = request.headers.cookie || "";
@@ -143,13 +174,18 @@ function createApplication({
 
   function getSession(request) {
     const token = getCookie(request, "domain_ledger_session");
-    const expiresAt = sessions.get(token);
-    if (!expiresAt) return false;
-    if (expiresAt <= Date.now()) {
+    const session = sessions.get(token);
+    if (!session) return null;
+    if (session.expiresAt <= Date.now()) {
       sessions.delete(token);
-      return false;
+      return null;
     }
-    return true;
+    const user = data.users.find((item) => item.id === session.userId);
+    if (!user || !user.enabled) {
+      sessions.delete(token);
+      return null;
+    }
+    return user;
   }
 
   function isSameOrigin(request) {
@@ -202,17 +238,21 @@ function createApplication({
       if (typeof input.username !== "string" || typeof input.password !== "string" || input.password.length > 1024) {
         return sendJson(response, 400, { error: "Enter your username and password." });
       }
-      const candidate = await scryptAsync(input.password, passwordSalt, passwordHash.length);
-      const validPassword = timingSafeEqual(candidate, passwordHash);
-      if (input.username !== authUsername || !validPassword) {
+      const username = input.username.trim().toLowerCase();
+      const user = data.users.find((item) => item.username === username);
+      const salt = user ? Buffer.from(user.passwordSalt, "base64") : bootstrapPasswordSalt;
+      const expectedHash = user ? Buffer.from(user.passwordHash, "base64") : bootstrapPasswordHash;
+      const candidate = await scryptAsync(input.password, salt, expectedHash.length);
+      const validPassword = timingSafeEqual(candidate, expectedHash);
+      if (!user || !user.enabled || !validPassword) {
         return sendJson(response, 401, { error: "Incorrect username or password." });
       }
       loginAttempts.delete(ip);
-      for (const [session, expiresAt] of sessions) {
-        if (expiresAt <= Date.now()) sessions.delete(session);
+      for (const [sessionToken, session] of sessions) {
+        if (session.expiresAt <= Date.now()) sessions.delete(sessionToken);
       }
       const token = randomBytes(32).toString("base64url");
-      sessions.set(token, Date.now() + SESSION_TTL_MS);
+      sessions.set(token, { userId: user.id, expiresAt: Date.now() + SESSION_TTL_MS });
       setSessionCookie(response, request, token, Math.floor(SESSION_TTL_MS / 1000));
       return sendJson(response, 200, { authenticated: true });
     } finally {
@@ -234,6 +274,7 @@ function createApplication({
 
   async function loadData() {
     await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+    let needsSave = false;
     try {
       data = { ...defaultData(), ...JSON.parse(await fs.readFile(dataPath, "utf8")) };
       data.settings = {
@@ -242,11 +283,77 @@ function createApplication({
         email: { ...defaultData().settings.email, ...data.settings?.email },
         telegram: { ...defaultData().settings.telegram, ...data.settings?.telegram },
       };
+      if (!Array.isArray(data.domains)) throw new Error("Stored domain list is invalid.");
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       data = defaultData();
-      await saveData();
+      needsSave = true;
     }
+
+    if (!Array.isArray(data.groups)) {
+      data.groups = [];
+      needsSave = true;
+    }
+    if (!Array.isArray(data.users)) {
+      data.users = [];
+      needsSave = true;
+    }
+    const validGroupIds = new Set(data.groups.map((group) => group.id));
+    data.domains = data.domains.map((domain) => {
+      const groupIds = Array.isArray(domain.groupIds)
+        ? domain.groupIds.filter((id) => validGroupIds.has(id))
+        : [];
+      if (!Array.isArray(domain.groupIds) || groupIds.length !== domain.groupIds.length) needsSave = true;
+      return { ...domain, groupIds };
+    });
+
+    const seenUsernames = new Set();
+    data.users = data.users.map((user) => {
+      const username = normalizeUsername(user.username);
+      if (seenUsernames.has(username)) throw new Error(`Duplicate account username: ${username}.`);
+      seenUsernames.add(username);
+      const groupRoles = Object.fromEntries(
+        Object.entries(user.groupRoles || {}).filter(([groupId, role]) =>
+          validGroupIds.has(groupId) && ["manager", "member"].includes(role),
+        ),
+      );
+      if (username !== user.username || !user.groupRoles || Object.keys(groupRoles).length !== Object.keys(user.groupRoles || {}).length) {
+        needsSave = true;
+      }
+      return {
+        ...user,
+        username,
+        role: user.role === "admin" ? "admin" : "user",
+        enabled: user.enabled !== false,
+        groupRoles,
+      };
+    });
+
+    const admins = data.users.filter((user) => user.role === "admin");
+    if (admins.length > 1) {
+      for (const user of admins.slice(1)) user.role = "user";
+      needsSave = true;
+    }
+    let admin = data.users.find((user) => user.role === "admin");
+    if (!admin || !admin.passwordSalt || !admin.passwordHash) {
+      const credentials = await createPasswordRecord(authPassword);
+      if (admin) {
+        Object.assign(admin, credentials);
+      } else {
+        admin = {
+          id: randomUUID(),
+          username: bootstrapUsername,
+          role: "admin",
+          enabled: true,
+          groupRoles: {},
+          createdAt: new Date().toISOString(),
+          ...credentials,
+        };
+        data.users.push(admin);
+      }
+      needsSave = true;
+    }
+    if (needsSave) await saveData();
   }
 
   function saveData() {
@@ -256,6 +363,100 @@ function createApplication({
       await fs.rename(temporaryPath, dataPath);
     });
     return saveChain;
+  }
+
+  function isAdmin(user) {
+    return user.role === "admin";
+  }
+
+  function manageableGroupIds(user) {
+    if (isAdmin(user)) return new Set(data.groups.map((group) => group.id));
+    return new Set(
+      Object.entries(user.groupRoles || {})
+        .filter(([, role]) => role === "manager")
+        .map(([groupId]) => groupId),
+    );
+  }
+
+  function canViewDomain(user, domain) {
+    return isAdmin(user) || domain.groupIds.some((groupId) => Object.hasOwn(user.groupRoles || {}, groupId));
+  }
+
+  function canManageDomain(user, domain) {
+    if (isAdmin(user)) return true;
+    const allowed = manageableGroupIds(user);
+    return domain.groupIds.some((groupId) => allowed.has(groupId));
+  }
+
+  function publicUser(user) {
+    return {
+      id: user.id,
+      username: user.username,
+      role: user.role,
+      groupRoles: user.groupRoles,
+      enabled: user.enabled,
+      canManageDomains: isAdmin(user) || Object.values(user.groupRoles || {}).includes("manager"),
+      canManageUsers: isAdmin(user),
+    };
+  }
+
+  function visibleGroups(user) {
+    return data.groups
+      .filter((group) => isAdmin(user) || Object.hasOwn(user.groupRoles || {}, group.id))
+      .map((group) => ({
+        ...group,
+        role: isAdmin(user) ? "admin" : user.groupRoles[group.id],
+      }));
+  }
+
+  function publicDomain(domain, user) {
+    const visibleGroupIds = isAdmin(user)
+      ? domain.groupIds
+      : domain.groupIds.filter((groupId) => Object.hasOwn(user.groupRoles || {}, groupId));
+    return {
+      ...domain,
+      groupIds: visibleGroupIds,
+      groupNames: visibleGroupIds.map((id) => data.groups.find((group) => group.id === id)?.name).filter(Boolean),
+      canManage: canManageDomain(user, domain),
+    };
+  }
+
+  function validateGroupRoles(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("Choose a role for each selected group.");
+    }
+    const roles = {};
+    for (const [groupId, role] of Object.entries(value)) {
+      if (!validGroupIds().has(groupId)) throw new Error("A selected group no longer exists.");
+      if (role !== "manager" && role !== "member") throw new Error("Choose manager or member for each group.");
+      roles[groupId] = role;
+    }
+    return roles;
+  }
+
+  function validGroupIds() {
+    return new Set(data.groups.map((group) => group.id));
+  }
+
+  function validateDomainGroups(value, user, existingDomain = null) {
+    if (!Array.isArray(value)) throw new Error("Select at least one group.");
+    const selected = [...new Set(value)];
+    const validGroups = validGroupIds();
+    if (selected.some((groupId) => !validGroups.has(groupId))) {
+      throw new Error("A selected group no longer exists.");
+    }
+    const manageable = manageableGroupIds(user);
+    if (!isAdmin(user) && selected.some((groupId) => !manageable.has(groupId))) {
+      throw new Error("You can assign domains only to groups you manage.");
+    }
+    const preserved = isAdmin(user)
+      ? []
+      : (existingDomain?.groupIds || []).filter((groupId) => !manageable.has(groupId));
+    const groupIds = [...new Set([...preserved, ...selected])];
+    if (!isAdmin(user) && !groupIds.some((groupId) => manageable.has(groupId))) {
+      throw new Error("Assign the domain to at least one group you manage.");
+    }
+    return groupIds;
   }
 
   function recordHistory(entry) {
@@ -421,22 +622,151 @@ function createApplication({
     return safeSettings(data.settings);
   }
 
-  async function handleApi(request, response, pathname) {
+  async function handleApi(request, response, pathname, user) {
     if (request.method === "GET" && pathname === "/api/state") {
+      const visibleDomains = data.domains.filter((domain) => canViewDomain(user, domain));
       return sendJson(response, 200, {
-        domains: data.domains,
-        settings: safeSettings(data.settings),
-        history: data.history,
+        user: publicUser(user),
+        groups: visibleGroups(user),
+        domains: visibleDomains.map((domain) => publicDomain(domain, user)),
+        settings: isAdmin(user) ? safeSettings(data.settings) : null,
+        history: data.history.filter((entry) => visibleDomains.some((domain) => domain.name === entry.domain)),
       });
     }
-    if (request.method === "POST" && pathname === "/api/domains") {
+    if (request.method === "GET" && pathname === "/api/users") {
+      if (!isAdmin(user)) return sendJson(response, 403, { error: "Only the main admin can manage users." });
+      return sendJson(response, 200, data.users.map(publicUser));
+    }
+    if (request.method === "POST" && pathname === "/api/users") {
+      if (!isAdmin(user)) return sendJson(response, 403, { error: "Only the main admin can manage users." });
       const input = await readJson(request);
+      const username = normalizeUsername(input.username);
+      if (data.users.some((item) => item.username === username)) {
+        return sendJson(response, 409, { error: "That username is already in use." });
+      }
+      const credentials = await createPasswordRecord(input.password);
+      const newUser = {
+        id: randomUUID(),
+        username,
+        role: "user",
+        enabled: true,
+        groupRoles: validateGroupRoles(input.groupRoles || {}),
+        createdAt: new Date().toISOString(),
+        ...credentials,
+      };
+      data.users.push(newUser);
+      await saveData();
+      return sendJson(response, 201, publicUser(newUser));
+    }
+    const userMatch = pathname.match(/^\/api\/users\/([a-f0-9-]+)$/i);
+    if (userMatch && request.method === "PUT") {
+      if (!isAdmin(user)) return sendJson(response, 403, { error: "Only the main admin can manage users." });
+      const target = data.users.find((item) => item.id === userMatch[1]);
+      if (!target) return sendJson(response, 404, { error: "User not found." });
+      if (isAdmin(target)) return sendJson(response, 403, { error: "The main admin account cannot be changed here." });
+      const input = await readJson(request);
+      if (typeof input.enabled !== "boolean") {
+        return sendJson(response, 400, { error: "Choose whether this account is enabled." });
+      }
+      target.groupRoles = validateGroupRoles(input.groupRoles);
+      target.enabled = input.enabled;
+      if (input.password) Object.assign(target, await createPasswordRecord(input.password));
+      if (!target.enabled) {
+        for (const [token, session] of sessions) {
+          if (session.userId === target.id) sessions.delete(token);
+        }
+      }
+      await saveData();
+      return sendJson(response, 200, publicUser(target));
+    }
+    if (userMatch && request.method === "DELETE") {
+      if (!isAdmin(user)) return sendJson(response, 403, { error: "Only the main admin can manage users." });
+      const index = data.users.findIndex((item) => item.id === userMatch[1]);
+      if (index < 0) return sendJson(response, 404, { error: "User not found." });
+      if (isAdmin(data.users[index]) || data.users[index].id === user.id) {
+        return sendJson(response, 403, { error: "You cannot remove the main admin account." });
+      }
+      const [removed] = data.users.splice(index, 1);
+      for (const [token, session] of sessions) {
+        if (session.userId === removed.id) sessions.delete(token);
+      }
+      await saveData();
+      return sendJson(response, 200, { ok: true });
+    }
+    if (request.method === "POST" && pathname === "/api/groups") {
+      if (!isAdmin(user)) return sendJson(response, 403, { error: "Only the main admin can manage groups." });
+      const input = await readJson(request);
+      const name = normalizeGroupName(input.name);
+      if (data.groups.some((group) => group.name.toLowerCase() === name.toLowerCase())) {
+        return sendJson(response, 409, { error: "That group name already exists." });
+      }
+      const group = { id: randomUUID(), name, createdAt: new Date().toISOString() };
+      data.groups.push(group);
+      await saveData();
+      return sendJson(response, 201, group);
+    }
+    const groupMatch = pathname.match(/^\/api\/groups\/([a-f0-9-]+)$/i);
+    if (groupMatch && request.method === "PUT") {
+      if (!isAdmin(user)) return sendJson(response, 403, { error: "Only the main admin can manage groups." });
+      const group = data.groups.find((item) => item.id === groupMatch[1]);
+      if (!group) return sendJson(response, 404, { error: "Group not found." });
+      const name = normalizeGroupName((await readJson(request)).name);
+      if (data.groups.some((item) => item.id !== group.id && item.name.toLowerCase() === name.toLowerCase())) {
+        return sendJson(response, 409, { error: "That group name already exists." });
+      }
+      group.name = name;
+      await saveData();
+      return sendJson(response, 200, group);
+    }
+    if (groupMatch && request.method === "DELETE") {
+      if (!isAdmin(user)) return sendJson(response, 403, { error: "Only the main admin can manage groups." });
+      const index = data.groups.findIndex((item) => item.id === groupMatch[1]);
+      if (index < 0) return sendJson(response, 404, { error: "Group not found." });
+      const [removed] = data.groups.splice(index, 1);
+      data.domains.forEach((domain) => {
+        domain.groupIds = domain.groupIds.filter((id) => id !== removed.id);
+      });
+      data.users.forEach((member) => {
+        delete member.groupRoles[removed.id];
+      });
+      await saveData();
+      return sendJson(response, 200, { ok: true });
+    }
+    if (request.method === "PUT" && pathname === "/api/auth/password") {
+      const input = await readJson(request);
+      if (typeof input.currentPassword !== "string" || typeof input.newPassword !== "string") {
+        return sendJson(response, 400, { error: "Enter your current and new passwords." });
+      }
+      const salt = Buffer.from(user.passwordSalt, "base64");
+      const expectedHash = Buffer.from(user.passwordHash, "base64");
+      const candidate = await scryptAsync(input.currentPassword, salt, expectedHash.length);
+      if (!timingSafeEqual(candidate, expectedHash)) {
+        return sendJson(response, 401, { error: "Current password is incorrect." });
+      }
+      const credentials = await createPasswordRecord(input.newPassword);
+      Object.assign(user, credentials);
+      for (const [token, session] of sessions) {
+        if (session.userId === user.id) sessions.delete(token);
+      }
+      const newToken = randomBytes(32).toString("base64url");
+      sessions.set(newToken, { userId: user.id, expiresAt: Date.now() + SESSION_TTL_MS });
+      setSessionCookie(response, request, newToken, Math.floor(SESSION_TTL_MS / 1000));
+      await saveData();
+      return sendJson(response, 200, { ok: true });
+    }
+    if (request.method === "POST" && pathname === "/api/domains") {
+      if (!isAdmin(user) && manageableGroupIds(user).size === 0) {
+        return sendJson(response, 403, { error: "You do not have permission to add domains." });
+      }
+      const input = await readJson(request);
+      const groupIds = validateDomainGroups(input.groupIds || [], user);
       const domain = {
         id: randomUUID(),
         name: normalizeDomain(input.name),
         expiryDate: parseExpiry(input.expiryDate),
         price: validatePrice(input.price),
         notes: String(input.notes || "").trim().slice(0, 500),
+        groupIds,
         createdAt: new Date().toISOString(),
       };
       if (data.domains.some((item) => item.name === domain.name)) {
@@ -444,38 +774,50 @@ function createApplication({
       }
       data.domains.push(domain);
       await saveData();
-      return sendJson(response, 201, domain);
+      return sendJson(response, 201, publicDomain(domain, user));
     }
     const domainMatch = pathname.match(/^\/api\/domains\/([a-f0-9-]+)$/i);
     if (domainMatch && request.method === "PUT") {
       const input = await readJson(request);
       const domain = data.domains.find((item) => item.id === domainMatch[1]);
       if (!domain) return sendJson(response, 404, { error: "Domain not found." });
+      if (!canViewDomain(user, domain)) return sendJson(response, 404, { error: "Domain not found." });
+      if (!canManageDomain(user, domain)) {
+        return sendJson(response, 403, { error: "You can manage only domains assigned to your groups." });
+      }
       const name = normalizeDomain(input.name);
       if (data.domains.some((item) => item.id !== domain.id && item.name === name)) {
         return sendJson(response, 409, { error: "That domain is already on your list." });
       }
+      const groupIds = validateDomainGroups(input.groupIds || [], user, domain);
       Object.assign(domain, {
         name,
         expiryDate: parseExpiry(input.expiryDate),
         price: validatePrice(input.price),
         notes: String(input.notes || "").trim().slice(0, 500),
+        groupIds,
       });
       await saveData();
-      return sendJson(response, 200, domain);
+      return sendJson(response, 200, publicDomain(domain, user));
     }
     if (domainMatch && request.method === "DELETE") {
       const index = data.domains.findIndex((item) => item.id === domainMatch[1]);
       if (index < 0) return sendJson(response, 404, { error: "Domain not found." });
+      if (!canViewDomain(user, data.domains[index])) return sendJson(response, 404, { error: "Domain not found." });
+      if (!canManageDomain(user, data.domains[index])) {
+        return sendJson(response, 403, { error: "You can manage only domains assigned to your groups." });
+      }
       data.domains.splice(index, 1);
       await saveData();
       return sendJson(response, 200, { ok: true });
     }
     if (request.method === "PUT" && pathname === "/api/settings") {
+      if (!isAdmin(user)) return sendJson(response, 403, { error: "Only the main admin can manage notification settings." });
       const settings = await updateSettings(await readJson(request));
       return sendJson(response, 200, settings);
     }
     if (request.method === "POST" && pathname === "/api/test-notification") {
+      if (!isAdmin(user)) return sendJson(response, 403, { error: "Only the main admin can test notifications." });
       const input = await readJson(request);
       const channel = input.channel;
       if (channel !== "email" && channel !== "telegram") {
@@ -503,7 +845,8 @@ function createApplication({
       const url = new URL(request.url, "http://localhost");
       if (url.pathname.startsWith("/api/")) {
         if (request.method === "GET" && url.pathname === "/api/auth/status") {
-          return sendJson(response, 200, { authenticated: getSession(request) });
+          const user = getSession(request);
+          return sendJson(response, 200, { authenticated: Boolean(user), user: user ? publicUser(user) : null });
         }
         if (request.method === "POST" && url.pathname === "/api/auth/login") {
           await handleLogin(request, response);
@@ -518,8 +861,9 @@ function createApplication({
         if (!["GET", "HEAD"].includes(request.method) && !isSameOrigin(request)) {
           return sendJson(response, 403, { error: "Request origin was rejected." });
         }
-        if (!getSession(request)) return sendJson(response, 401, { error: "Sign in to continue." });
-        await handleApi(request, response, url.pathname);
+        const user = getSession(request);
+        if (!user) return sendJson(response, 401, { error: "Sign in to continue." });
+        await handleApi(request, response, url.pathname, user);
         return;
       }
       if (request.method !== "GET" && request.method !== "HEAD") {
@@ -554,7 +898,7 @@ function createApplication({
   return {
     server,
     async start() {
-      passwordHash = await scryptAsync(authPassword, passwordSalt, 64);
+      bootstrapPasswordHash = await scryptAsync(authPassword, bootstrapPasswordSalt, 64);
       await loadData();
       await checkNotifications();
       const timer = setInterval(() => {

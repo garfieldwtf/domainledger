@@ -13,9 +13,16 @@ npm start
 
 Requires Node.js 20.12 or newer. Open [http://127.0.0.1:3000](http://127.0.0.1:3000), then sign in with the username and password from `.env`. The server refuses to start without an `APP_PASSWORD` of at least 14 characters. It binds to loopback by default; set `HOST=0.0.0.0` only when running behind an HTTPS reverse proxy. Set `PORT` to change the listening port.
 
-## Authentication and online hosting
+## Accounts, roles, and groups
 
-This is a single-admin app: configure `APP_USERNAME` and `APP_PASSWORD` as deployment environment variables (or in the ignored local `.env` file). Login uses scrypt password verification, an HTTP-only SameSite session cookie, an eight-hour in-memory session, request-origin checks, and per-IP login rate limiting. Sessions end when the server restarts. Do not commit `.env` or `data/tracker.json`.
+Configure `APP_USERNAME` and `APP_PASSWORD` as the initial main-admin credentials through deployment environment variables (or the ignored local `.env` file). User accounts and scrypt password hashes are stored in `data/tracker.json`; after the first startup, use the account settings page to change the admin password and create additional accounts. Login uses an HTTP-only SameSite session cookie, an eight-hour in-memory session, request-origin checks, and per-IP login rate limiting. Sessions end when the server restarts. Do not commit `.env` or `data/tracker.json`.
+
+The main admin can manage every domain, user, group, and notification setting. Users may belong to multiple groups, with a separate **manager** or **member** role in each:
+
+- **Group managers** can add, edit, and remove domains assigned to groups they manage. They cannot manage accounts, groups, or notification settings.
+- **Members** can view domains assigned to their groups but cannot change them.
+
+Only the main admin assigns group memberships and assigns domains to groups. Domains without group assignments are visible only to the main admin. Existing domain data is preserved when upgrading; older domains remain unassigned until the admin gives groups access.
 
 For an online deployment, terminate HTTPS at a trusted reverse proxy and forward the original `Host` and `X-Forwarded-Proto` headers. Configure the environment variables through the hosting provider's secret settings, not in source control. The local JSON store is suitable for a single instance with persistent disk; do not run multiple replicas against the same JSON file. Back up `data/tracker.json`.
 
@@ -33,7 +40,7 @@ For Telegram, create a bot with BotFather and obtain the target chat ID. The bot
 
 ## Data and deployment
 
-Notification credentials are saved in the local JSON file; restrict access to the server and its `data/` directory. Back up `data/tracker.json` to preserve your domain list and settings.
+Notification credentials, user accounts, group assignments, and domain data are saved in the local JSON file; restrict access to the server and its `data/` directory. Back up `data/tracker.json` to preserve your domain list, settings, and access configuration.
 
 ## Tests
 

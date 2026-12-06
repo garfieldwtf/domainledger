@@ -42,8 +42,8 @@
             <p>Get a heads-up before any renewal sneaks up on you.</p>
             <button type="button" class="text-button" id="sidebar-settings">Set up alerts <span>→</span></button>
           </div>
-          <button type="button" class="profile-button" id="logout-button" aria-label="Sign out of My workspace">
-            <span class="avatar">D</span><span class="profile-copy"><strong>My workspace</strong><small>Sign out</small></span><span class="profile-dots">↗</span>
+          <button type="button" class="profile-button" id="account-side-button" aria-label="Account settings">
+            <span class="avatar" id="sidebar-avatar">D</span><span class="profile-copy"><strong id="sidebar-username">Account</strong><small>Account settings</small></span><span class="profile-dots">⚙</span>
           </button>
         </div>
       </aside>
@@ -54,7 +54,7 @@
           <div class="top-actions">
             <span class="saved-indicator"><i></i> All changes saved</span>
             <button class="icon-button" id="settings-button" type="button" aria-label="Notification settings" title="Notification settings">⚙</button>
-            <button class="avatar top-avatar" id="top-logout-button" type="button" aria-label="Sign out">D</button>
+            <button class="avatar top-avatar" id="account-button" type="button" aria-label="Account settings">D</button>
           </div>
         </header>
 
@@ -128,6 +128,7 @@
           <label class="field-label">Renewal price <span class="required">*</span><span class="price-input"><span id="price-currency">$</span><input name="price" type="number" min="0" step="0.01" placeholder="18.99" required></span></label>
         </div>
         <label class="field-label">Notes <span class="optional">(optional)</span><textarea name="notes" rows="2" maxlength="500" placeholder="Registrar, plan, or anything worth remembering"></textarea></label>
+        <fieldset class="group-role-fieldset hidden" id="domain-group-fieldset"><legend class="field-label">Groups with access</legend><div class="group-role-options" id="domain-group-options"></div><p class="field-hint">Only selected groups can view this domain. Group managers can edit its details.</p></fieldset>
         <p class="form-error hidden" id="domain-error" role="alert"></p>
         <div class="modal-actions"><button type="button" class="button button-quiet" data-close="domain-dialog">Cancel</button><button type="submit" class="button button-primary" id="domain-save-button">Save domain</button></div>
       </form>
@@ -160,6 +161,55 @@
         <p class="form-success hidden" id="settings-success" role="status"></p>
         <div class="modal-actions"><button type="button" class="button button-quiet" data-close="settings-dialog">Close</button><button type="submit" class="button button-primary" id="settings-save-button">Save settings</button></div>
       </form>
+    </dialog>
+
+    <dialog id="account-dialog" class="modal settings-modal">
+      <div class="account-content">
+        <div class="modal-header"><div><p class="eyebrow">YOUR PROFILE</p><h2>Account settings</h2><p class="modal-intro">Manage your sign-in and account access.</p></div><button type="button" class="close-button" data-close="account-dialog" aria-label="Close">×</button></div>
+        <div class="account-identity"><span class="avatar" id="account-avatar">D</span><div><strong id="account-username"></strong><small id="account-role"></small></div></div>
+        <form id="password-form">
+          <h3>Change password</h3>
+          <label class="field-label">Current password<input name="currentPassword" type="password" autocomplete="current-password" required></label>
+          <div class="form-row"><label class="field-label">New password<input name="newPassword" type="password" autocomplete="new-password" minlength="14" required></label><label class="field-label">Confirm new password<input name="confirmPassword" type="password" autocomplete="new-password" minlength="14" required></label></div>
+          <p class="form-error hidden" id="password-error" role="alert"></p>
+          <p class="form-success hidden" id="password-success" role="status"></p>
+          <div class="modal-actions"><button type="submit" class="button button-primary" id="password-save-button">Update password</button></div>
+        </form>
+        <section class="admin-tools hidden" id="admin-tools">
+          <div><p class="eyebrow">MAIN ADMIN</p><h3>Access management</h3><p class="modal-intro">Create groups, add users, and control which domains each group can manage.</p></div>
+          <div class="admin-tool-buttons"><button type="button" class="button button-quiet" id="manage-groups-button">Manage groups</button><button type="button" class="button button-quiet" id="manage-users-button">Manage users</button></div>
+        </section>
+        <div class="modal-actions"><button type="button" class="button button-quiet" id="account-signout-button">Sign out</button><button type="button" class="button button-quiet" data-close="account-dialog">Done</button></div>
+      </div>
+    </dialog>
+
+    <dialog id="users-dialog" class="modal settings-modal">
+      <div class="management-content">
+        <div class="modal-header"><div><p class="eyebrow">MAIN ADMIN</p><h2>Manage users</h2><p class="modal-intro">Assign each user a manager or member role in one or more groups.</p></div><button type="button" class="close-button" data-close="users-dialog" aria-label="Close">×</button></div>
+        <form id="user-form">
+          <input type="hidden" name="id">
+          <div class="form-row"><label class="field-label">Username<input name="username" type="text" autocomplete="off" required></label><label class="field-label">Password<input name="password" type="password" autocomplete="new-password" placeholder="At least 14 characters"></label></div>
+          <p class="field-hint" id="user-password-hint">Set an initial password; users can change it in account settings.</p>
+          <fieldset class="group-role-fieldset"><legend class="field-label">Group access</legend><div class="group-role-options" id="user-group-options"></div></fieldset>
+          <label class="checkbox-line"><input name="enabled" type="checkbox" checked> Account enabled</label>
+          <p class="form-error hidden" id="user-error" role="alert"></p>
+          <div class="modal-actions"><button type="button" class="button button-quiet" id="user-cancel-button">Cancel</button><button type="submit" class="button button-primary" id="user-save-button">Add user</button></div>
+        </form>
+        <div class="management-list"><h3>Current users</h3><div id="user-list"></div></div>
+      </div>
+    </dialog>
+
+    <dialog id="groups-dialog" class="modal settings-modal">
+      <div class="management-content">
+        <div class="modal-header"><div><p class="eyebrow">MAIN ADMIN</p><h2>Manage groups</h2><p class="modal-intro">Domains are visible to users who belong to an assigned group.</p></div><button type="button" class="close-button" data-close="groups-dialog" aria-label="Close">×</button></div>
+        <form id="group-form">
+          <input type="hidden" name="id">
+          <label class="field-label">Group name<input name="name" type="text" maxlength="50" required placeholder="e.g. Client Alpha"></label>
+          <p class="form-error hidden" id="group-error" role="alert"></p>
+          <div class="modal-actions"><button type="button" class="button button-quiet" id="group-cancel-button">Clear</button><button type="submit" class="button button-primary" id="group-save-button">Add group</button></div>
+        </form>
+        <div class="management-list"><h3>Current groups</h3><div id="group-list"></div></div>
+      </div>
     </dialog>
 
     <dialog id="delete-dialog" class="modal confirm-modal">

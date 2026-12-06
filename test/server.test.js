@@ -126,3 +126,131 @@ test("domain API persists edits and does not expose notification credentials", a
   const loggedOut = await fetch(`${baseUrl}/api/state`, { headers: { cookie } });
   assert.equal(loggedOut.status, 401);
 });
+
+test("migrates existing domains and enforces group-scoped user roles", async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "domain-ledger-acl-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dataDir, "tracker.json"), JSON.stringify({
+    domains: [{ id: "legacy-domain", name: "legacy.example", expiryDate: "2027-01-01", price: 12, notes: "", createdAt: "2026-01-01T00:00:00.000Z" }],
+    settings: {},
+    history: [],
+  }));
+  const app = createApplication({
+    dataDir,
+    checkIntervalMs: 60_000,
+    authUsername: "test-admin",
+    authPassword: "test-passphrase-long-enough",
+  });
+  await app.start();
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve, reject) => app.server.close((error) => error ? reject(error) : resolve())));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  async function login(username, password) {
+    const response = await fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: baseUrl },
+      body: JSON.stringify({ username, password }),
+    });
+    assert.equal(response.status, 200);
+    return response.headers.get("set-cookie").split(";")[0];
+  }
+  async function call(cookie, pathname, method = "GET", body) {
+    const response = await fetch(`${baseUrl}${pathname}`, {
+      method,
+      headers: {
+        cookie,
+        origin: baseUrl,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { response, body: await response.json() };
+  }
+
+  const adminCookie = await login("test-admin", "test-passphrase-long-enough");
+  let result = await call(adminCookie, "/api/state");
+  assert.equal(result.body.domains[0].name, "legacy.example");
+  assert.deepEqual(result.body.domains[0].groupIds, []);
+
+  let created = await call(adminCookie, "/api/groups", "POST", { name: "Operations" });
+  assert.equal(created.response.status, 201);
+  const operationsId = created.body.id;
+  created = await call(adminCookie, "/api/groups", "POST", { name: "Confidential" });
+  assert.equal(created.response.status, 201);
+  const confidentialId = created.body.id;
+
+  created = await call(adminCookie, "/api/domains", "POST", {
+    name: "shared.example", expiryDate: "2027-05-01", price: 18.99, groupIds: [operationsId, confidentialId],
+  });
+  assert.equal(created.response.status, 201);
+  const sharedDomainId = created.body.id;
+  created = await call(adminCookie, "/api/domains", "POST", {
+    name: "confidential.example", expiryDate: "2027-06-01", price: 9, groupIds: [confidentialId],
+  });
+  assert.equal(created.response.status, 201);
+  const confidentialDomainId = created.body.id;
+
+  created = await call(adminCookie, "/api/users", "POST", {
+    username: "group-manager", password: "manager-passphrase-long", groupRoles: {
+      [operationsId]: "manager", [confidentialId]: "member",
+    },
+  });
+  assert.equal(created.response.status, 201);
+  const managerId = created.body.id;
+  created = await call(adminCookie, "/api/users", "POST", {
+    username: "group-member", password: "member-passphrase-long", groupRoles: {
+      [operationsId]: "member",
+    },
+  });
+  assert.equal(created.response.status, 201);
+
+  const managerCookie = await login("group-manager", "manager-passphrase-long");
+  result = await call(managerCookie, "/api/state");
+  assert.deepEqual(result.body.domains.map((domain) => domain.name).sort(), ["confidential.example", "shared.example"]);
+  assert.equal(result.body.settings, null);
+  assert.equal(result.body.domains.find((domain) => domain.name === "confidential.example").canManage, false);
+  const managerEdit = await call(managerCookie, `/api/domains/${sharedDomainId}`, "PUT", {
+    name: "shared.example", expiryDate: "2028-05-01", price: 22, notes: "", groupIds: [operationsId],
+  });
+  assert.equal(managerEdit.response.status, 200);
+  const saved = JSON.parse(await fs.readFile(path.join(dataDir, "tracker.json"), "utf8"));
+  assert.deepEqual(saved.domains.find((domain) => domain.id === sharedDomainId).groupIds.sort(), [operationsId, confidentialId].sort());
+  const outOfScopeEdit = await call(managerCookie, `/api/domains/${confidentialDomainId}`, "PUT", {
+    name: "confidential.example", expiryDate: "2028-06-01", price: 9, groupIds: [confidentialId],
+  });
+  assert.equal(outOfScopeEdit.response.status, 403);
+  const usersDenied = await call(managerCookie, "/api/users");
+  assert.equal(usersDenied.response.status, 403);
+
+  const memberCookie = await login("group-member", "member-passphrase-long");
+  result = await call(memberCookie, "/api/state");
+  assert.deepEqual(result.body.domains.map((domain) => domain.name), ["shared.example"]);
+  const memberEdit = await call(memberCookie, `/api/domains/${sharedDomainId}`, "PUT", {
+    name: "shared.example", expiryDate: "2028-05-01", price: 22, groupIds: [operationsId],
+  });
+  assert.equal(memberEdit.response.status, 403);
+  const memberCreate = await call(memberCookie, "/api/domains", "POST", {
+    name: "new.example", expiryDate: "2028-05-01", price: 1, groupIds: [operationsId],
+  });
+  assert.equal(memberCreate.response.status, 403);
+  const memberPasswordChange = await call(memberCookie, "/api/auth/password", "PUT", {
+    currentPassword: "member-passphrase-long",
+    newPassword: "member-passphrase-renewed",
+  });
+  assert.equal(memberPasswordChange.response.status, 200);
+  const updatedMemberCookie = memberPasswordChange.response.headers.get("set-cookie").split(";")[0];
+  assert.equal((await call(memberCookie, "/api/state")).response.status, 401);
+  assert.equal((await call(updatedMemberCookie, "/api/state")).response.status, 200);
+
+  const managerCreate = await call(managerCookie, "/api/domains", "POST", {
+    name: "manager-created.example", expiryDate: "2028-07-01", price: 3, groupIds: [operationsId],
+  });
+  assert.equal(managerCreate.response.status, 201);
+
+  const disabled = await call(adminCookie, `/api/users/${managerId}`, "PUT", {
+    enabled: false, groupRoles: { [operationsId]: "manager", [confidentialId]: "member" },
+  });
+  assert.equal(disabled.response.status, 200);
+  const disabledSession = await call(managerCookie, "/api/state");
+  assert.equal(disabledSession.response.status, 401);
+});
