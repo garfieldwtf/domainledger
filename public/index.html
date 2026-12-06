@@ -169,6 +169,10 @@
           <label class="checkbox-line"><input name="sslMonitoringEnabled" type="checkbox"> Check certificate expiry daily</label>
           <p class="field-hint" id="ssl-domain-status">Monitoring is off for this domain. Checks only use public HTTPS addresses.</p>
         </fieldset>
+        <fieldset class="group-role-fieldset"><legend class="field-label">Domain registration expiry</legend>
+          <label class="checkbox-line"><input name="registrationExpiryMonitoringEnabled" type="checkbox"> Check registration expiry daily using RDAP</label>
+          <p class="field-hint" id="registration-expiry-status">Automatic RDAP checks are off. You can still run a one-time check from the domain list.</p>
+        </fieldset>
         <fieldset class="group-role-fieldset hidden" id="domain-group-fieldset"><legend class="field-label">Groups with access</legend><div class="group-role-options" id="domain-group-options"></div><p class="field-hint">Only selected groups can view this domain. Group managers can edit its details.</p></fieldset>
         <p class="form-error hidden" id="domain-error" role="alert"></p>
         <div class="modal-actions"><button type="button" class="button button-quiet" data-close="domain-dialog">Cancel</button><button type="submit" class="button button-primary" id="domain-save-button">Save domain</button></div>

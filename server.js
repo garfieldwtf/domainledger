@@ -1,6 +1,7 @@
 const fs = require("node:fs/promises");
 const dns = require("node:dns/promises");
 const http = require("node:http");
+const https = require("node:https");
 const net = require("node:net");
 const path = require("node:path");
 const { promisify } = require("node:util");
@@ -17,6 +18,8 @@ const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 5;
 const SSL_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const REGISTRATION_EXPIRY_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const RDAP_BOOTSTRAP_URL = "https://data.iana.org/rdap/dns.json";
 const MAX_AUDIT_ENTRIES = 1000;
 const USERNAME_PATTERN = /^[a-z0-9][a-z0-9._-]{2,31}$/;
 const GROUP_NAME_MAX_LENGTH = 50;
@@ -186,6 +189,53 @@ function isPublicIpAddress(address) {
   return true;
 }
 
+function requestPublicHttpsJson(value, maxBytes = 1_000_000) {
+  const url = new URL(value);
+  if (url.protocol !== "https:" || url.username || url.password || (url.port && url.port !== "443") || net.isIP(url.hostname)) {
+    throw new Error("RDAP lookups require a public HTTPS server.");
+  }
+  return new Promise((resolve, reject) => {
+    const request = https.get(url, {
+      headers: { accept: "application/rdap+json, application/json" },
+      lookup(hostname, options, callback) {
+        dns.lookup(hostname, { all: true, verbatim: true }).then((addresses) => {
+          if (!addresses.length || addresses.some(({ address }) => !isPublicIpAddress(address))) {
+            callback(new Error("RDAP server must resolve only to public IP addresses."));
+            return;
+          }
+          if (options.all) callback(null, [addresses[0]]);
+          else callback(null, addresses[0].address, addresses[0].family);
+        }, callback);
+      },
+    }, (response) => {
+      if (response.statusCode !== 200) {
+        response.resume();
+        reject(new Error(`RDAP server returned HTTP ${response.statusCode || "unknown"}.`));
+        return;
+      }
+      const chunks = [];
+      let bytes = 0;
+      response.on("data", (chunk) => {
+        bytes += chunk.length;
+        if (bytes > maxBytes) {
+          request.destroy(new Error("RDAP response is too large."));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on("end", () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        } catch {
+          reject(new Error("RDAP server returned invalid JSON."));
+        }
+      });
+    });
+    request.setTimeout(8000, () => request.destroy(new Error("RDAP request timed out.")));
+    request.on("error", reject);
+  });
+}
+
 function parseCsv(text) {
   const rows = [];
   let row = [];
@@ -272,6 +322,13 @@ function normalizeDomainRecord(domain, validGroupIds) {
       ? domain.sslLastCheckedAt
       : null,
     sslLastError: String(domain.sslLastError || "").slice(0, 300),
+    registrationExpiryMonitoringEnabled: domain.registrationExpiryMonitoringEnabled === true,
+    registrationExpiryDate: domain.registrationExpiryDate ? parseExpiry(domain.registrationExpiryDate) : null,
+    registrationExpiryCheckedAt: typeof domain.registrationExpiryCheckedAt === "string" && Number.isFinite(Date.parse(domain.registrationExpiryCheckedAt))
+      ? domain.registrationExpiryCheckedAt
+      : null,
+    registrationExpirySource: String(domain.registrationExpirySource || "").slice(0, 253),
+    registrationExpiryCheckError: String(domain.registrationExpiryCheckError || "").slice(0, 300),
     renewalHistory,
   };
 }
@@ -303,6 +360,7 @@ function safeSettings(settings) {
 function createApplication({
   dataDir = path.join(ROOT, "data"),
   checkIntervalMs = 60 * 60 * 1000,
+  rdapJsonFetcher = requestPublicHttpsJson,
   authUsername = process.env.APP_USERNAME || "admin",
   authPassword = process.env.APP_PASSWORD,
 } = {}) {
@@ -319,6 +377,9 @@ function createApplication({
   const loginAttempts = new Map();
   const loginInFlight = new Set();
   const sslChecksInFlight = new Set();
+  const registrationChecksInFlight = new Map();
+  let rdapBootstrap = null;
+  let rdapBootstrapExpiresAt = 0;
   let data;
   let saveChain = Promise.resolve();
   let bootstrapPasswordHash;
@@ -638,6 +699,12 @@ function createApplication({
       ? Boolean(existingDomain?.sslMonitoringEnabled)
       : input.sslMonitoringEnabled;
     if (typeof sslMonitoringEnabled !== "boolean") throw new Error("Choose whether SSL monitoring is enabled.");
+    const registrationExpiryMonitoringEnabled = input.registrationExpiryMonitoringEnabled === undefined
+      ? Boolean(existingDomain?.registrationExpiryMonitoringEnabled)
+      : input.registrationExpiryMonitoringEnabled;
+    if (typeof registrationExpiryMonitoringEnabled !== "boolean") {
+      throw new Error("Choose whether registration expiry monitoring is enabled.");
+    }
     const reminderDays = input.reminderDays === undefined
       ? existingDomain?.reminderDays ?? null
       : input.reminderDays === null ? null : validateReminderDays(input.reminderDays);
@@ -661,6 +728,7 @@ function createApplication({
       reminderDays,
       notificationChannels,
       sslMonitoringEnabled,
+      registrationExpiryMonitoringEnabled,
     };
   }
 
@@ -864,6 +932,119 @@ function createApplication({
     }
   }
 
+  async function getRdapBootstrap() {
+    if (rdapBootstrap && rdapBootstrapExpiresAt > Date.now()) return rdapBootstrap;
+    const bootstrap = await rdapJsonFetcher(RDAP_BOOTSTRAP_URL);
+    if (!bootstrap || !Array.isArray(bootstrap.services)) {
+      throw new Error("IANA returned an invalid RDAP service list.");
+    }
+    rdapBootstrap = bootstrap;
+    rdapBootstrapExpiresAt = Date.now() + REGISTRATION_EXPIRY_CHECK_INTERVAL_MS;
+    return rdapBootstrap;
+  }
+
+  async function rdapEndpointForDomain(domainName) {
+    const tld = domainName.split(".").at(-1);
+    const bootstrap = await getRdapBootstrap();
+    const service = bootstrap.services.find((item) =>
+      Array.isArray(item) && Array.isArray(item[0]) &&
+      item[0].some((candidate) => String(candidate).toLowerCase() === tld) && Array.isArray(item[1]),
+    );
+    if (!service) throw new Error(`No RDAP service is listed for .${tld}.`);
+    const endpoint = service[1].find((candidate) => {
+      if (typeof candidate !== "string") return false;
+      try {
+        return new URL(candidate).protocol === "https:";
+      } catch {
+        return false;
+      }
+    });
+    if (!endpoint) throw new Error(`No secure RDAP service is available for .${tld}.`);
+    const base = new URL(endpoint);
+    if (base.username || base.password || (base.port && base.port !== "443") || net.isIP(base.hostname)) {
+      throw new Error("The RDAP service list contains an invalid server URL.");
+    }
+    base.pathname = `${base.pathname.replace(/\/?$/, "/")}domain/${encodeURIComponent(domainName)}`;
+    base.search = "";
+    base.hash = "";
+    return base;
+  }
+
+  function expiryFromRdapResponse(response) {
+    if (!response || !Array.isArray(response.events)) {
+      throw new Error("RDAP response does not include domain expiry events.");
+    }
+    const dates = response.events
+      .filter((event) => ["expiration", "expiry", "domain expiration"].includes(String(event.eventAction || "").toLowerCase()))
+      .map((event) => {
+        const date = typeof event.eventDate === "string" ? event.eventDate.match(/^\d{4}-\d{2}-\d{2}/)?.[0] : null;
+        if (!date) return null;
+        try {
+          return parseExpiry(date);
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort();
+    if (!dates.length) throw new Error("RDAP response does not include a valid domain expiry date.");
+    return dates.at(-1);
+  }
+
+  async function checkRegistrationExpiry(domain, { force = false, now = new Date() } = {}) {
+    const inFlight = registrationChecksInFlight.get(domain.id);
+    if (inFlight) return inFlight;
+    const checkedAt = domain.registrationExpiryCheckedAt ? Date.parse(domain.registrationExpiryCheckedAt) : 0;
+    if (!force && checkedAt > now.getTime() - REGISTRATION_EXPIRY_CHECK_INTERVAL_MS) {
+      return { skipped: true, expiryDate: domain.registrationExpiryDate };
+    }
+    const checkedDomainName = domain.name;
+    const operation = (async () => {
+      try {
+        const endpoint = await rdapEndpointForDomain(checkedDomainName);
+        const rdapResponse = await rdapJsonFetcher(endpoint.toString());
+        const expiryDate = expiryFromRdapResponse(rdapResponse);
+        if (domain.name !== checkedDomainName) {
+          throw new Error("Domain name changed during the lookup; run another check.");
+        }
+        domain.registrationExpiryDate = expiryDate;
+        domain.registrationExpirySource = endpoint.hostname;
+        domain.registrationExpiryCheckError = "";
+        domain.registrationExpiryCheckedAt = new Date().toISOString();
+        await saveData();
+        return { expiryDate, source: endpoint.hostname };
+      } catch (error) {
+        if (domain.name !== checkedDomainName) {
+          domain.registrationExpiryDate = null;
+          domain.registrationExpiryCheckedAt = null;
+          domain.registrationExpirySource = "";
+          domain.registrationExpiryCheckError = "Domain name changed during the lookup; run another check.";
+          await saveData();
+          throw new Error(domain.registrationExpiryCheckError);
+        }
+        domain.registrationExpiryCheckError = String(error.message || "RDAP lookup failed.").slice(0, 300);
+        domain.registrationExpiryCheckedAt = new Date().toISOString();
+        await saveData();
+        throw error;
+      } finally {
+        registrationChecksInFlight.delete(domain.id);
+      }
+    })();
+    registrationChecksInFlight.set(domain.id, operation);
+    return operation;
+  }
+
+  async function checkRegistrationExpiries(now = new Date()) {
+    for (const domain of data.domains) {
+      if (!domain.registrationExpiryMonitoringEnabled) continue;
+      try {
+        await checkRegistrationExpiry(domain, { now });
+      } catch (error) {
+        console.error(`Registration expiry check failed for ${domain.name}:`, error.message);
+      }
+    }
+  }
+
   async function readJson(request, maxBytes = 1_000_000) {
     let body = "";
     for await (const chunk of request) {
@@ -1054,6 +1235,7 @@ function createApplication({
       const columns = [
         "name", "expiryDate", "price", "notes", "registrar", "renewalUrl", "autoRenew",
         "responsible", "groupIds", "reminderDays", "notificationChannels", "sslMonitoringEnabled",
+        "registrationExpiryMonitoringEnabled",
       ];
       const visibleDomains = data.domains.filter((domain) => canViewDomain(user, domain));
       const rows = visibleDomains.map((domain) => {
@@ -1067,6 +1249,7 @@ function createApplication({
           reminderDays: domain.reminderDays?.join("|") || "",
           notificationChannels: domain.notificationChannels?.join("|") || "",
           sslMonitoringEnabled: String(domain.sslMonitoringEnabled),
+          registrationExpiryMonitoringEnabled: String(domain.registrationExpiryMonitoringEnabled),
         };
         return columns.map((column) => encodeCsvField(values[column])).join(",");
       });
@@ -1090,6 +1273,7 @@ function createApplication({
         return sendJson(response, 400, { error: "CSV must include name, expiryDate, and price columns." });
       }
       const imported = [];
+      const importedDomains = [];
       const errors = [];
       let duplicates = 0;
       for (let index = 0; index < records.length; index += 1) {
@@ -1119,6 +1303,13 @@ function createApplication({
           if (row.sslMonitoringEnabled && !["true", "false", "yes", "no", "on", "off"].includes(row.sslMonitoringEnabled.toLowerCase())) {
             throw new Error("sslMonitoringEnabled must be true or false.");
           }
+          const registrationExpiryMonitoringEnabled = row.registrationExpiryMonitoringEnabled === "" || row.registrationExpiryMonitoringEnabled === undefined
+            ? false
+            : ["true", "yes", "on"].includes(row.registrationExpiryMonitoringEnabled.toLowerCase());
+          if (row.registrationExpiryMonitoringEnabled &&
+              !["true", "false", "yes", "no", "on", "off"].includes(row.registrationExpiryMonitoringEnabled.toLowerCase())) {
+            throw new Error("registrationExpiryMonitoringEnabled must be true or false.");
+          }
           const input = {
             ...row,
             name,
@@ -1126,6 +1317,7 @@ function createApplication({
             reminderDays,
             notificationChannels,
             sslMonitoringEnabled,
+            registrationExpiryMonitoringEnabled,
           };
           const groupIds = row.groupIds
             ? row.groupIds.split("|").filter(Boolean)
@@ -1139,16 +1331,31 @@ function createApplication({
             sslExpiryDate: null,
             sslLastCheckedAt: null,
             sslLastError: "",
+            registrationExpiryDate: null,
+            registrationExpiryCheckedAt: null,
+            registrationExpirySource: "",
+            registrationExpiryCheckError: "",
             renewalHistory: [],
           };
           data.domains.push(domain);
+          importedDomains.push(domain);
           imported.push(domain.name);
           recordAudit(user, "imported domain", domain);
         } catch (error) {
           errors.push({ row: index + 2, name: String(row.name || "").slice(0, 253), error: error.message });
         }
       }
-      if (imported.length) await saveData();
+      if (imported.length) {
+        await saveData();
+        importedDomains.forEach((domain) => {
+          if (domain.sslMonitoringEnabled) {
+            checkSslCertificates().catch((error) => console.error("SSL check failed:", error));
+          }
+          if (domain.registrationExpiryMonitoringEnabled) {
+            checkRegistrationExpiry(domain).catch((error) => console.error(`Registration expiry check failed for ${domain.name}:`, error.message));
+          }
+        });
+      }
       return sendJson(response, 200, { imported: imported.length, duplicates, errors });
     }
     if (request.method === "GET" && pathname === "/api/backup") {
@@ -1348,6 +1555,10 @@ function createApplication({
         sslExpiryDate: null,
         sslLastCheckedAt: null,
         sslLastError: "",
+        registrationExpiryDate: null,
+        registrationExpiryCheckedAt: null,
+        registrationExpirySource: "",
+        registrationExpiryCheckError: "",
         renewalHistory: [],
       };
       if (data.domains.some((item) => item.name === domain.name)) {
@@ -1358,6 +1569,9 @@ function createApplication({
       await saveData();
       if (domain.sslMonitoringEnabled) {
         checkSslCertificates().catch((error) => console.error("SSL check failed:", error));
+      }
+      if (domain.registrationExpiryMonitoringEnabled) {
+        checkRegistrationExpiry(domain).catch((error) => console.error(`Registration expiry check failed for ${domain.name}:`, error.message));
       }
       return sendJson(response, 201, publicDomain(domain, user));
     }
@@ -1391,6 +1605,47 @@ function createApplication({
       await saveData();
       return sendJson(response, 201, renewal);
     }
+    const registrationCheckMatch = pathname.match(/^\/api\/domains\/([a-f0-9-]+)\/check-registration-expiry$/i);
+    if (registrationCheckMatch && request.method === "POST") {
+      const domain = data.domains.find((item) => item.id === registrationCheckMatch[1]);
+      if (!domain || !canViewDomain(user, domain)) return sendJson(response, 404, { error: "Domain not found." });
+      if (!canManageDomain(user, domain)) {
+        return sendJson(response, 403, { error: "You can check expiry only for domains you can manage." });
+      }
+      try {
+        const result = await checkRegistrationExpiry(domain, { force: true });
+        return sendJson(response, 200, {
+          domain: publicDomain(domain, user),
+          expiryDate: result.expiryDate,
+          source: domain.registrationExpirySource,
+        });
+      } catch (error) {
+        return sendJson(response, 422, { error: error.message, domain: publicDomain(domain, user) });
+      }
+    }
+    const applyRegistrationExpiryMatch = pathname.match(/^\/api\/domains\/([a-f0-9-]+)\/apply-registration-expiry$/i);
+    if (applyRegistrationExpiryMatch && request.method === "POST") {
+      const domain = data.domains.find((item) => item.id === applyRegistrationExpiryMatch[1]);
+      if (!domain || !canViewDomain(user, domain)) return sendJson(response, 404, { error: "Domain not found." });
+      if (!canManageDomain(user, domain)) {
+        return sendJson(response, 403, { error: "You can update only domains assigned to groups you manage." });
+      }
+      if (!domain.registrationExpiryDate) {
+        return sendJson(response, 409, { error: "Check the domain expiry before applying a detected date." });
+      }
+      const lastCheckedAt = Date.parse(domain.registrationExpiryCheckedAt || "");
+      if (domain.registrationExpiryCheckError || !Number.isFinite(lastCheckedAt) ||
+          lastCheckedAt < Date.now() - REGISTRATION_EXPIRY_CHECK_INTERVAL_MS) {
+        return sendJson(response, 409, { error: "The RDAP result is stale or failed. Check expiry again before applying it." });
+      }
+      const previousExpiry = domain.expiryDate;
+      domain.expiryDate = domain.registrationExpiryDate;
+      if (previousExpiry !== domain.expiryDate) {
+        recordAudit(user, "applied RDAP expiry", domain, [previousExpiry, domain.expiryDate]);
+        await saveData();
+      }
+      return sendJson(response, 200, publicDomain(domain, user));
+    }
     const domainMatch = pathname.match(/^\/api\/domains\/([a-f0-9-]+)$/i);
     if (domainMatch && request.method === "PUT") {
       const input = await readJson(request);
@@ -1408,15 +1663,27 @@ function createApplication({
       const changedFields = Object.keys(fields).filter((key) => JSON.stringify(domain[key]) !== JSON.stringify(fields[key]));
       changedFields.push(...(JSON.stringify(domain.groupIds) === JSON.stringify(groupIds) ? [] : ["groupIds"]));
       const shouldCheckSsl = !domain.sslMonitoringEnabled && fields.sslMonitoringEnabled;
+      const registrationDomainChanged = domain.name !== fields.name;
+      const shouldCheckRegistrationExpiry = fields.registrationExpiryMonitoringEnabled &&
+        (!domain.registrationExpiryMonitoringEnabled || registrationDomainChanged);
       Object.assign(domain, fields, { groupIds });
       if (shouldCheckSsl) {
         domain.sslLastCheckedAt = null;
         domain.sslLastError = "";
       }
+      if (registrationDomainChanged || shouldCheckRegistrationExpiry) {
+        domain.registrationExpiryDate = null;
+        domain.registrationExpiryCheckedAt = null;
+        domain.registrationExpirySource = "";
+        domain.registrationExpiryCheckError = "";
+      }
       if (changedFields.length) recordAudit(user, "updated domain", domain, changedFields);
       await saveData();
       if (shouldCheckSsl) {
         checkSslCertificates().catch((error) => console.error("SSL check failed:", error));
+      }
+      if (shouldCheckRegistrationExpiry) {
+        checkRegistrationExpiry(domain).catch((error) => console.error(`Registration expiry check failed for ${domain.name}:`, error.message));
       }
       return sendJson(response, 200, publicDomain(domain, user));
     }
@@ -1525,9 +1792,11 @@ function createApplication({
       await loadData();
       await checkNotifications();
       checkSslCertificates().catch((error) => console.error("SSL check failed:", error));
+      checkRegistrationExpiries().catch((error) => console.error("Registration expiry checks failed:", error));
       const timer = setInterval(() => {
         checkNotifications().catch((error) => console.error("Notification check failed:", error));
         checkSslCertificates().catch((error) => console.error("SSL check failed:", error));
+        checkRegistrationExpiries().catch((error) => console.error("Registration expiry checks failed:", error));
       }, checkIntervalMs);
       timer.unref();
       return server;

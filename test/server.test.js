@@ -112,7 +112,9 @@ test("supports domain metadata, reminders, CSV, renewals, audit, and full backup
   const exported = await fetch(`${baseUrl}/api/domains/export.csv`, { headers: headers() });
   assert.equal(exported.status, 200);
   assert.match(exported.headers.get("content-type"), /text\/csv/);
-  assert.match(await exported.text(), /feature\.example/);
+  const exportedCsv = await exported.text();
+  assert.match(exportedCsv, /feature\.example/);
+  assert.match(exportedCsv, /registrationExpiryMonitoringEnabled/);
 
   const imported = await fetch(`${baseUrl}/api/domains/import.csv`, {
     method: "POST",
@@ -143,6 +145,98 @@ test("supports domain metadata, reminders, CSV, renewals, audit, and full backup
   state = await call("/api/state");
   assert.deepEqual(state.body.domains.map((domain) => domain.name).sort(), ["csv.example", "feature.example"]);
   assert.equal(state.body.domains.find((domain) => domain.name === "feature.example").renewalHistory.length, 1);
+});
+
+test("checks registration expiry with RDAP and requires approval before changing the saved expiry", async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "domain-ledger-rdap-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const rdapRequests = [];
+  const app = createApplication({
+    dataDir,
+    checkIntervalMs: 60_000,
+    authUsername: "test-admin",
+    authPassword: "test-passphrase-long-enough",
+    rdapJsonFetcher: async (url) => {
+      rdapRequests.push(url);
+      if (url === "https://data.iana.org/rdap/dns.json") {
+        return { services: [[["example"], ["https://rdap.example/"]]] };
+      }
+      if (url === "https://rdap.example/domain/lookup.example") {
+        return { events: [{ eventAction: "expiration", eventDate: "2028-09-10T00:00:00Z" }] };
+      }
+      return { events: [{ eventAction: "registration", eventDate: "2025-01-01T00:00:00Z" }] };
+    },
+  });
+  await app.start();
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve, reject) => app.server.close((error) => error ? reject(error) : resolve())));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const login = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: baseUrl },
+    body: JSON.stringify({ username: "test-admin", password: "test-passphrase-long-enough" }),
+  });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get("set-cookie").split(";")[0];
+  async function call(pathname, method = "GET", body) {
+    const response = await fetch(`${baseUrl}${pathname}`, {
+      method,
+      headers: {
+        cookie,
+        origin: baseUrl,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { response, body: await response.json() };
+  }
+
+  const created = await call("/api/domains", "POST", {
+    name: "lookup.example", expiryDate: "2027-01-01", price: 12, registrationExpiryMonitoringEnabled: false,
+  });
+  assert.equal(created.response.status, 201);
+  const checked = await call(`/api/domains/${created.body.id}/check-registration-expiry`, "POST", {});
+  assert.equal(checked.response.status, 200);
+  assert.equal(checked.body.expiryDate, "2028-09-10");
+  assert.equal(checked.body.source, "rdap.example");
+  assert.equal(checked.body.domain.expiryDate, "2027-01-01");
+  assert.deepEqual(rdapRequests, [
+    "https://data.iana.org/rdap/dns.json",
+    "https://rdap.example/domain/lookup.example",
+  ]);
+
+  const unsupported = await call("/api/domains", "POST", {
+    name: "unsupported.invalid", expiryDate: "2027-01-01", price: 4,
+  });
+  assert.equal(unsupported.response.status, 201);
+  const unsupportedCheck = await call(`/api/domains/${unsupported.body.id}/check-registration-expiry`, "POST", {});
+  assert.equal(unsupportedCheck.response.status, 422);
+  assert.match(unsupportedCheck.body.error, /No RDAP service is listed/);
+  const failedLookupState = await call("/api/state");
+  assert.match(
+    failedLookupState.body.domains.find((domain) => domain.id === unsupported.body.id).registrationExpiryCheckError,
+    /No RDAP service is listed/,
+  );
+
+  const applied = await call(`/api/domains/${created.body.id}/apply-registration-expiry`, "POST", {});
+  assert.equal(applied.response.status, 200);
+  assert.equal(applied.body.expiryDate, "2028-09-10");
+  const audit = await call("/api/audit");
+  assert.ok(audit.body.some((entry) => entry.action === "applied RDAP expiry"));
+
+  const enabled = await call(`/api/domains/${created.body.id}`, "PUT", {
+    name: "lookup.example", expiryDate: "2028-09-10", price: 12, registrationExpiryMonitoringEnabled: true,
+  });
+  assert.equal(enabled.response.status, 200);
+  let state;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    state = await call("/api/state");
+    if (state.body.domains.find((domain) => domain.id === created.body.id).registrationExpiryDate) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const updatedDomain = state.body.domains.find((domain) => domain.id === created.body.id);
+  assert.equal(updatedDomain.registrationExpiryMonitoringEnabled, true);
+  assert.equal(updatedDomain.registrationExpiryDate, "2028-09-10");
 });
 
 test("domain API persists edits and does not expose notification credentials", async (t) => {
@@ -289,6 +383,7 @@ test("migrates existing domains and enforces group-scoped user roles", async (t)
   assert.equal(result.body.domains[0].name, "legacy.example");
   assert.deepEqual(result.body.domains[0].groupIds, []);
   assert.equal(result.body.domains[0].sslMonitoringEnabled, false);
+  assert.equal(result.body.domains[0].registrationExpiryMonitoringEnabled, false);
   assert.deepEqual(result.body.domains[0].effectiveReminderDays, [30, 15, 10, 5, 3, 1, 0]);
 
   let created = await call(adminCookie, "/api/groups", "POST", { name: "Operations" });

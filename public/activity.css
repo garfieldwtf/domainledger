@@ -61,6 +61,10 @@
 .ssl-status.error small{max-width:150px;overflow:hidden;text-overflow:ellipsis}
 .ssl-status.soon{color:#b17b27}
 .ssl-status.urgent,.ssl-status.error{color:#cb535c}
+.registration-expiry-status{display:block;max-width:210px;margin-top:3px;overflow:hidden;text-overflow:ellipsis;color:#9298a6;font-size:8px;white-space:nowrap}
+.registration-expiry-status.warning{color:#b17b27}
+.registration-expiry-status.error{color:#cb535c}
+.apply-expiry-action{display:block;margin-top:4px}
 .auto-renew-status.on{color:#378969}
 .auto-renew-status.off{color:#b17b27}
 .auto-renew-status.unknown{color:#9298a6}
