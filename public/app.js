@@ -102,6 +102,17 @@ function render() {
   `).join("");
 }
 
+function updateActiveSection() {
+  const section = window.location.hash === "#domains" ? "domains" : "overview";
+  $$(".nav-link").forEach((link) => {
+    const active = link.hash === `#${section}`;
+    link.classList.toggle("active", active);
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  });
+  $("#breadcrumb-current").textContent = section === "domains" ? "My domains" : "Overview";
+}
+
 async function api(url, options = {}) {
   const response = await fetch(url, {
     ...options,
@@ -335,6 +346,8 @@ $("#domain-search").addEventListener("input", (event) => {
   state.query = event.target.value.trim();
   render();
 });
+window.addEventListener("hashchange", updateActiveSection);
+updateActiveSection();
 
 $$("[data-close]").forEach((button) => {
   button.addEventListener("click", () => $(`#${button.dataset.close}`).close());
