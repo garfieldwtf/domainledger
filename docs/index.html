@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f6f7fb">
+    <meta name="description" content="Keep domain expiry dates, renewal costs, and notification settings in one private workspace.">
+    <title>Domain Ledger — Domain renewal tracker</title>
+    <style>
+      :root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#20263a;background:#f6f7fb;font-synthesis:none;text-rendering:optimizeLegibility}*{box-sizing:border-box}body{margin:0}.wrap{max-width:1080px;padding:24px;margin:auto}.nav{display:flex;align-items:center;justify-content:space-between}.brand{display:flex;align-items:center;gap:10px;color:#20263a;font-weight:800;letter-spacing:-.4px;text-decoration:none}.mark{display:grid;place-items:center;width:37px;height:37px;border-radius:12px;background:#6c5ce7;color:white;font-size:20px}.nav a:last-child{color:#6555dc;text-decoration:none;font-size:14px;font-weight:650}.hero{padding:104px 0 78px;max-width:720px}.eyebrow{color:#7767df;font-size:12px;font-weight:750;letter-spacing:1.6px}.hero h1{margin:17px 0;font-size:clamp(42px,8vw,72px);line-height:1.04;letter-spacing:-4px}.hero h1 span{color:#6c5ce7}.hero p{max-width:580px;color:#737b8d;font-size:18px;line-height:1.7}.actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:27px}.button{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 18px;border:1px solid #e4e6ed;border-radius:8px;color:#4d5568;background:white;text-decoration:none;font-size:14px;font-weight:650}.button.primary{color:white;background:#6857e8;border-color:#6857e8}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:12px 0 70px}.card{padding:22px;border:1px solid #e8eaf0;border-radius:13px;background:#fff}.card .icon{display:grid;place-items:center;width:37px;height:37px;border-radius:10px;background:#f1efff;color:#6857e8;font-size:18px}.card h2{margin:18px 0 7px;font-size:17px}.card p{margin:0;color:#7e8493;font-size:14px;line-height:1.6}.notice{padding:17px 19px;border:1px solid #e9e6ff;border-radius:10px;background:#f2f0ff;color:#6053bb;font-size:14px;line-height:1.65}.footer{display:flex;justify-content:space-between;gap:12px;margin-top:72px;padding:20px 0;border-top:1px solid #e5e7ee;color:#9499a7;font-size:12px}.footer a{color:#7465db;text-decoration:none}@media(max-width:700px){.hero{padding:75px 0 55px}.hero h1{letter-spacing:-2.5px}.hero p{font-size:16px}.grid{grid-template-columns:1fr;margin-bottom:45px}.wrap{padding:19px}.footer{margin-top:50px;flex-direction:column}}
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <nav class="nav" aria-label="Main navigation">
+        <a class="brand" href="./"><span class="mark">◎</span> Domain Ledger</a>
+        <a href="https://github.com/garfieldwtf/domainledger">View on GitHub ↗</a>
+      </nav>
+      <section class="hero">
+        <div class="eyebrow">YOUR DOMAINS, UNDER CONTROL</div>
+        <h1>Never miss a<br>renewal <span>again.</span></h1>
+        <p>Track domain expiry dates and renewal costs in one private workspace. Get a timely heads-up by email or Telegram, and update your next expiry whenever you renew.</p>
+        <div class="actions">
+          <a class="button primary" href="https://github.com/garfieldwtf/domainledger#readme">Get started</a>
+          <a class="button" href="https://github.com/garfieldwtf/domainledger">Browse source</a>
+        </div>
+      </section>
+      <section class="grid" aria-label="Features">
+        <article class="card"><span class="icon">◷</span><h2>Renewal reminders</h2><p>Choose alerts for 30, 15, 10, 5, 3, 1, or 0 days before expiry. Deliver them through email, Telegram, or both.</p></article>
+        <article class="card"><span class="icon">↗</span><h2>Know your renewal budget</h2><p>Record a renewal price for every domain, see your total portfolio budget, and include the cost in every notification.</p></article>
+        <article class="card"><span class="icon">◎</span><h2>Keep details current</h2><p>Edit expiry dates and prices after renewing. Your domain list and notification settings stay on your own server.</p></article>
+      </section>
+      <aside class="notice"><strong>Hosting note:</strong> this GitHub Pages site is a static project page. The authenticated tracker and its notification scheduler must run on a separate Node.js host. Follow the setup and HTTPS guidance in the README.</aside>
+      <footer class="footer"><span>Domain Ledger · Open-source self-hosted tracker</span><a href="https://github.com/garfieldwtf/domainledger/blob/main/README.md">Setup and security guide</a></footer>
+    </main>
+  </body>
+</html>

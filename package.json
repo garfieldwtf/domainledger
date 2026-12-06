@@ -1,0 +1,16 @@
+{
+  "name": "domain-validity-tracker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A self-hosted dashboard for domain renewals and expiry notifications.",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20.12"
+  },
+  "dependencies": {
+    "nodemailer": "^10.6.4"
+  }
+}

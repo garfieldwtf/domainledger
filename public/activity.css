@@ -1,0 +1,21 @@
+.activity-section{margin-top:15px;background:#fff;border:1px solid #eceef3;border-radius:10px;overflow:hidden}
+.activity-heading{padding:16px 20px 11px}
+.activity-heading h2{margin:0;font:750 13px Manrope,sans-serif}
+.activity-heading p{margin:5px 0 0;color:#969baa;font-size:10px}
+.activity-row{display:flex;align-items:center;gap:10px;padding:10px 20px;border-top:1px solid #f0f1f5}
+.activity-status{display:grid;place-items:center;flex:none;width:21px;height:21px;border-radius:50%;font-size:11px;font-weight:700}
+.activity-status.sent{background:#edf8f3;color:#388a6d}
+.activity-status.failed{background:#fff0f1;color:#cb535c}
+.activity-copy{display:grid;gap:3px;min-width:0}
+.activity-copy strong{font-size:10px;color:#434a5c}
+.activity-copy strong span{margin-left:5px;color:#8f95a4;font-weight:500;text-transform:capitalize}
+.activity-copy small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9298a6;font-size:9px}
+.activity-row time{margin-left:auto;white-space:nowrap;color:#a0a5b1;font-size:9px}
+@media(max-width:480px){.activity-heading{padding:14px}.activity-row{padding:10px 14px;gap:8px}.activity-row time{font-size:8px}}
+.auth-modal{width:min(390px,calc(100vw - 28px));padding:31px}
+.auth-modal form{gap:14px}
+.auth-mark{display:grid;place-items:center;width:42px;height:42px;margin-bottom:3px;border-radius:12px;background:#f1efff;color:#6b5ce7;font-size:23px}
+.auth-modal h1{margin:0;color:#20263a;font:750 24px Manrope,sans-serif;letter-spacing:-.8px}
+.auth-intro{margin:-7px 0 3px;color:#8e94a2;font-size:11px;line-height:1.55}
+.auth-submit{width:100%;margin-top:3px}
+.auth-modal .field-label input{min-height:40px}

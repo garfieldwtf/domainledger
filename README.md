@@ -1,0 +1,42 @@
+# Domain Ledger
+
+A self-hosted domain renewal tracker. Add domains, set their expiry and renewal price, update those details whenever they change, and receive reminders by email, Telegram, or both.
+
+## Run locally
+
+```sh
+cp .env.example .env
+# Edit .env and replace APP_PASSWORD with a unique, long passphrase.
+npm install
+npm start
+```
+
+Requires Node.js 20.12 or newer. Open [http://127.0.0.1:3000](http://127.0.0.1:3000), then sign in with the username and password from `.env`. The server refuses to start without an `APP_PASSWORD` of at least 14 characters. It binds to loopback by default; set `HOST=0.0.0.0` only when running behind an HTTPS reverse proxy. Set `PORT` to change the listening port.
+
+## Authentication and online hosting
+
+This is a single-admin app: configure `APP_USERNAME` and `APP_PASSWORD` as deployment environment variables (or in the ignored local `.env` file). Login uses scrypt password verification, an HTTP-only SameSite session cookie, an eight-hour in-memory session, request-origin checks, and per-IP login rate limiting. Sessions end when the server restarts. Do not commit `.env` or `data/tracker.json`.
+
+For an online deployment, terminate HTTPS at a trusted reverse proxy and forward the original `Host` and `X-Forwarded-Proto` headers. Configure the environment variables through the hosting provider's secret settings, not in source control. The local JSON store is suitable for a single instance with persistent disk; do not run multiple replicas against the same JSON file. Back up `data/tracker.json`.
+
+## GitHub Pages
+
+GitHub Pages publishes a static project information page at [garfieldwtf.github.io/domainledger](https://garfieldwtf.github.io/domainledger/); it does not run the Node app, API, authentication, persistent data, or scheduled notifications. Deploy the app itself on a Node-capable host. The Pages workflow publishes `docs/` after a push to `main`.
+
+## Notifications
+
+Open **Notification settings** to choose any combination of 30, 15, 10, 5, 3, 1, and 0 days before expiry. Add a 3-letter currency code and configure an SMTP server, a Telegram bot token and chat ID, or both. The test buttons save the entered settings and send a test notification.
+
+The app checks for due reminders at startup and hourly. Each successful channel/domain/expiry/day reminder is sent once. A notification includes the domain, expiry date, and renewal price. Failed attempts appear in the recent activity data returned by `/api/state` and are retried on a later check.
+
+For Telegram, create a bot with BotFather and obtain the target chat ID. The bot must be able to message that chat. For email, use an SMTP provider's host, port, TLS mode, username, and app password as applicable.
+
+## Data and deployment
+
+Notification credentials are saved in the local JSON file; restrict access to the server and its `data/` directory. Back up `data/tracker.json` to preserve your domain list and settings.
+
+## Tests
+
+```sh
+npm test
+```

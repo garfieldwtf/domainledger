@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f7fb">
+    <title>Domain Ledger — Renewal tracker</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="/activity.css">
+  </head>
+  <body>
+    <dialog id="auth-dialog" class="modal auth-modal" aria-labelledby="auth-title">
+      <form id="login-form">
+        <div class="auth-mark">◎</div>
+        <p class="eyebrow">PRIVATE WORKSPACE</p>
+        <h1 id="auth-title">Welcome back</h1>
+        <p class="auth-intro">Sign in to manage your domains and renewal alerts.</p>
+        <label class="field-label">Username<input name="username" type="text" autocomplete="username" required autofocus></label>
+        <label class="field-label">Password<input name="password" type="password" autocomplete="current-password" required></label>
+        <p class="form-error hidden" id="login-error" role="alert"></p>
+        <button type="submit" class="button button-primary auth-submit" id="login-button">Sign in</button>
+      </form>
+    </dialog>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <a class="brand" href="/" aria-label="Domain Ledger home">
+          <span class="brand-mark"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 3 27 9v14l-11 6L5 23V9l11-6Z"/><path d="M11 17h10M16 12v10"/></svg></span>
+          <span class="brand-name">domain<span>ledger</span></span>
+        </a>
+        <div class="workspace-label">WORKSPACE</div>
+        <nav class="side-nav" aria-label="Main navigation">
+          <a class="nav-link active" href="#overview"><span class="nav-icon">◫</span> Overview</a>
+          <a class="nav-link" href="#domains"><span class="nav-icon">◎</span> My domains <span class="nav-count" id="nav-count">0</span></a>
+        </nav>
+        <div class="sidebar-bottom">
+          <div class="sidebar-card">
+            <span class="sparkle">✳</span>
+            <strong>Stay one step ahead</strong>
+            <p>Get a heads-up before any renewal sneaks up on you.</p>
+            <button type="button" class="text-button" id="sidebar-settings">Set up alerts <span>→</span></button>
+          </div>
+          <button type="button" class="profile-button" id="logout-button" aria-label="Sign out of My workspace">
+            <span class="avatar">D</span><span class="profile-copy"><strong>My workspace</strong><small>Sign out</small></span><span class="profile-dots">↗</span>
+          </button>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <header class="topbar">
+          <div class="breadcrumbs">Workspace <span>/</span> <strong>Overview</strong></div>
+          <div class="top-actions">
+            <span class="saved-indicator"><i></i> All changes saved</span>
+            <button class="icon-button" id="settings-button" type="button" aria-label="Notification settings" title="Notification settings">⚙</button>
+            <button class="avatar top-avatar" id="top-logout-button" type="button" aria-label="Sign out">D</button>
+          </div>
+        </header>
+
+        <div class="page-content" id="overview">
+          <section class="page-heading">
+            <div>
+              <p class="eyebrow">YOUR DOMAIN PORTFOLIO</p>
+              <h1>Good to see you<span class="heading-dot">.</span></h1>
+              <p class="subheading">A clear view of what you own and what’s coming up.</p>
+            </div>
+            <button type="button" class="button button-primary" id="add-domain-button"><span class="plus">+</span> Add a domain</button>
+          </section>
+
+          <section class="stats-grid" aria-label="Domain summary">
+            <article class="stat-card">
+              <div class="stat-label">Total domains <span class="stat-icon blue">◎</span></div>
+              <div class="stat-value" id="total-domains">0</div>
+              <div class="stat-note">In your portfolio</div>
+            </article>
+            <article class="stat-card">
+              <div class="stat-label">Expiring soon <span class="stat-icon amber">◷</span></div>
+              <div class="stat-value" id="expiring-domains">0</div>
+              <div class="stat-note">Within the next 30 days</div>
+            </article>
+            <article class="stat-card renewal-card">
+              <div class="stat-label">Renewal budget <span class="stat-icon green">↗</span></div>
+              <div class="stat-value" id="renewal-budget">$0.00</div>
+              <div class="stat-note">Total across all domains</div>
+            </article>
+          </section>
+
+          <section class="domains-section" id="domains">
+            <div class="section-heading">
+              <div>
+                <h2>Your domains <span class="section-count" id="section-count">0</span></h2>
+                <p>Keep your renewals tidy and on time.</p>
+              </div>
+              <label class="search-box"><span>⌕</span><input id="domain-search" type="search" placeholder="Search domains..." aria-label="Search domains"></label>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>DOMAIN</th><th>RENEWAL DATE</th><th>TIME LEFT</th><th>RENEWAL COST</th><th></th></tr></thead>
+                <tbody id="domain-list"></tbody>
+              </table>
+              <div class="empty-state" id="empty-state">
+                <div class="empty-illustration"><span>◎</span><i>✳</i></div>
+                <h3>Your domain list starts here</h3>
+                <p>Add your first domain and we’ll help you keep its renewal on your radar.</p>
+                <button type="button" class="button button-primary" id="empty-add-button"><span class="plus">+</span> Add your first domain</button>
+              </div>
+              <div class="no-results hidden" id="no-results">No domains match that search.</div>
+            </div>
+            <div class="table-footer"><span id="table-summary">Showing 0 domains</span><span>Expiry dates are calendar dates</span></div>
+          </section>
+          <section class="activity-section hidden" id="activity-section" aria-label="Notification activity">
+            <div class="activity-heading"><div><h2>Notification activity</h2><p>Recent delivery attempts for your renewal reminders.</p></div></div>
+            <div class="activity-list" id="activity-list"></div>
+          </section>
+          <footer class="page-footer"><span>Domain Ledger <span class="footer-separator">·</span> Your renewals, under control.</span><button type="button" id="footer-settings">Notification settings <span>↗</span></button></footer>
+        </div>
+      </main>
+    </div>
+
+    <dialog id="domain-dialog" class="modal">
+      <form id="domain-form">
+        <div class="modal-header"><div><p class="eyebrow">DOMAIN DETAILS</p><h2 id="domain-dialog-title">Add a domain</h2></div><button type="button" class="close-button" data-close="domain-dialog" aria-label="Close">×</button></div>
+        <input type="hidden" name="id">
+        <label class="field-label">Domain name <span class="required">*</span><input name="name" type="text" placeholder="yourdomain.com" required autocomplete="url" spellcheck="false"></label>
+        <div class="form-row">
+          <label class="field-label">Next expiry date <span class="required">*</span><input name="expiryDate" type="date" required></label>
+          <label class="field-label">Renewal price <span class="required">*</span><span class="price-input"><span id="price-currency">$</span><input name="price" type="number" min="0" step="0.01" placeholder="18.99" required></span></label>
+        </div>
+        <label class="field-label">Notes <span class="optional">(optional)</span><textarea name="notes" rows="2" maxlength="500" placeholder="Registrar, plan, or anything worth remembering"></textarea></label>
+        <p class="form-error hidden" id="domain-error" role="alert"></p>
+        <div class="modal-actions"><button type="button" class="button button-quiet" data-close="domain-dialog">Cancel</button><button type="submit" class="button button-primary" id="domain-save-button">Save domain</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="settings-dialog" class="modal settings-modal">
+      <form id="settings-form">
+        <div class="modal-header"><div><p class="eyebrow">AUTOMATIC REMINDERS</p><h2>Notification settings</h2><p class="modal-intro">Choose when to be reminded and where renewal alerts should go.</p></div><button type="button" class="close-button" data-close="settings-dialog" aria-label="Close">×</button></div>
+        <fieldset class="reminder-fieldset"><legend class="field-label">Remind me before expiry</legend><div class="reminder-options" id="reminder-options"></div></fieldset>
+        <label class="field-label currency-field">Display currency <input name="currency" maxlength="3" placeholder="USD" required></label>
+        <div class="channel-card">
+          <div class="channel-heading"><span class="channel-icon email-icon">✉</span><div><strong>Email</strong><small>Send reminders through your SMTP server</small></div><label class="switch"><input name="email.enabled" type="checkbox"><span></span></label></div>
+          <div class="channel-fields">
+            <div class="form-row"><label class="field-label">SMTP host<input name="email.host" placeholder="smtp.example.com"></label><label class="field-label">Port<input name="email.port" type="number" min="1" max="65535" value="587"></label></div>
+            <div class="form-row"><label class="field-label">Username<input name="email.user" autocomplete="username"></label><label class="field-label">Password<input name="email.password" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved password"></label></div>
+            <label class="checkbox-line"><input name="email.secure" type="checkbox"> Use implicit TLS (usually port 465)</label>
+            <div class="form-row"><label class="field-label">From address<input name="email.from" type="email" placeholder="alerts@example.com"></label><label class="field-label">Send reminders to<input name="email.to" type="email" placeholder="you@example.com"></label></div>
+            <div class="channel-footer"><span class="channel-status" id="email-status">Not configured</span><button type="button" class="text-button test-button" data-channel="email">Save &amp; test email →</button></div>
+          </div>
+        </div>
+        <div class="channel-card">
+          <div class="channel-heading"><span class="channel-icon telegram-icon">➤</span><div><strong>Telegram</strong><small>Send reminders to a Telegram chat</small></div><label class="switch"><input name="telegram.enabled" type="checkbox"><span></span></label></div>
+          <div class="channel-fields">
+            <label class="field-label">Bot token<input name="telegram.botToken" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved token"></label>
+            <label class="field-label">Chat ID<input name="telegram.chatId" placeholder="Your chat ID"></label>
+            <div class="channel-footer"><span class="channel-status" id="telegram-status">Not configured</span><button type="button" class="text-button test-button" data-channel="telegram">Save &amp; test message →</button></div>
+          </div>
+        </div>
+        <p class="form-error hidden" id="settings-error" role="alert"></p>
+        <p class="form-success hidden" id="settings-success" role="status"></p>
+        <div class="modal-actions"><button type="button" class="button button-quiet" data-close="settings-dialog">Close</button><button type="submit" class="button button-primary" id="settings-save-button">Save settings</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="delete-dialog" class="modal confirm-modal">
+      <form id="delete-form"><div class="modal-header"><div><p class="eyebrow">REMOVE DOMAIN</p><h2>Remove this domain?</h2></div><button type="button" class="close-button" data-close="delete-dialog" aria-label="Close">×</button></div><p class="confirm-copy">This will remove <strong id="delete-domain-name"></strong> from your portfolio. You can add it again any time.</p><input type="hidden" name="id"><div class="modal-actions"><button type="button" class="button button-quiet" data-close="delete-dialog">Keep domain</button><button type="submit" class="button button-danger">Remove domain</button></div></form>
+    </dialog>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="/app.js" defer></script>
+  </body>
+</html>
