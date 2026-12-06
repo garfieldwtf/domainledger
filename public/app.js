@@ -150,18 +150,19 @@ function render() {
       Date.now() - registrationExpiryCheckedAt <= 24 * 60 * 60 * 1000;
     const expiryDiffers = detectedExpiry && detectedExpiry !== domain.expiryDate &&
       !domain.registrationExpiryCheckError && registrationExpiryIsFresh;
+    const registrationProtocol = domain.registrationExpiryProtocol?.toUpperCase() || "Registry";
     const registrationExpiryStatus = domain.registrationExpiryCheckError
-      ? `RDAP check failed: ${domain.registrationExpiryCheckError}`
+      ? `Registration check failed: ${domain.registrationExpiryCheckError}`
       : detectedExpiry
-        ? `RDAP: ${detectedExpiry}${domain.registrationExpirySource ? ` · ${domain.registrationExpirySource}` : ""}${registrationExpiryCheckedAt ? ` · checked ${dateFormatter.format(new Date(registrationExpiryCheckedAt))}` : ""}${registrationExpiryIsFresh ? "" : " · check again to refresh"}`
+        ? `${registrationProtocol} expiry: ${detectedExpiry}${domain.registrationExpirySource ? ` · ${domain.registrationExpirySource}` : ""}${registrationExpiryCheckedAt ? ` · checked ${dateFormatter.format(new Date(registrationExpiryCheckedAt))}` : ""}${registrationExpiryIsFresh ? "" : " · check again to refresh"}`
         : !domain.registrationExpiryMonitoringEnabled
-          ? domain.registrationExpiryCheckedAt ? "Manual RDAP check" : ""
-          : "RDAP check pending";
+          ? domain.registrationExpiryCheckedAt ? "Manual registration check" : ""
+          : "Registration check pending";
     const registrationExpiryNote = registrationExpiryStatus
       ? `<small class="registration-expiry-status ${domain.registrationExpiryCheckError ? "error" : expiryDiffers ? "warning" : ""}">${escapeHtml(registrationExpiryStatus)}</small>`
       : "";
     const applyDetectedExpiry = expiryDiffers && domain.canManage
-      ? `<button class="row-action apply-expiry-action" type="button" data-apply-registration-expiry="${escapeHtml(domain.id)}">Apply RDAP date</button>`
+      ? `<button class="row-action apply-expiry-action" type="button" data-apply-registration-expiry="${escapeHtml(domain.id)}">Apply detected date</button>`
       : "";
     const expiryCell = `<span class="expiry-date">${dateFormatter.format(new Date(`${domain.expiryDate}T00:00:00Z`))}</span>${registrationExpiryNote}${applyDetectedExpiry}`;
     const actions = `<div class="row-actions">${domain.canManage ? `<button class="row-action" type="button" data-check-registration-expiry="${escapeHtml(domain.id)}">Check expiry</button><button class="row-action" type="button" data-edit="${escapeHtml(domain.id)}">Edit</button><button class="row-action" type="button" data-renew="${escapeHtml(domain.id)}">Renew</button><button class="row-action delete" type="button" data-delete="${escapeHtml(domain.id)}" aria-label="Remove ${escapeHtml(domain.name)}">Remove</button>` : ""}<button class="row-action" type="button" data-history="${escapeHtml(domain.id)}">History</button></div>`;
@@ -333,12 +334,12 @@ function openDomainDialog(domain = null) {
       ? `Certificate expiry: ${domain.sslExpiryDate}${domain.sslLastCheckedAt ? ` · checked ${dateFormatter.format(new Date(domain.sslLastCheckedAt))}` : ""}`
       : domain?.sslMonitoringEnabled ? "Monitoring is enabled. The first check is pending." : "Monitoring is off for this domain. Checks only use public HTTPS addresses.";
   $("#registration-expiry-status").textContent = domain?.registrationExpiryCheckError
-    ? `Last RDAP check failed: ${domain.registrationExpiryCheckError}`
+    ? `Last registration check failed: ${domain.registrationExpiryCheckError}`
     : domain?.registrationExpiryDate
-      ? `RDAP reports ${domain.registrationExpiryDate} from ${domain.registrationExpirySource || "the registry"}${domain.registrationExpiryCheckedAt ? ` · checked ${new Date(domain.registrationExpiryCheckedAt).toLocaleString()}` : ""}${!registrationCheckIsFresh ? " · stale; run Check expiry again." : domain.registrationExpiryDate !== domain.expiryDate ? " · differs from the saved expiry; choose Apply in the domain row to update it." : ""}`
+      ? `${(domain.registrationExpiryProtocol || "registry").toUpperCase()} reports ${domain.registrationExpiryDate} from ${domain.registrationExpirySource || "the registry"}${domain.registrationExpiryCheckedAt ? ` · checked ${new Date(domain.registrationExpiryCheckedAt).toLocaleString()}` : ""}${!registrationCheckIsFresh ? " · stale; run Check expiry again." : domain.registrationExpiryDate !== domain.expiryDate ? " · differs from the saved expiry; choose Apply in the domain row to update it." : ""}`
       : domain?.registrationExpiryMonitoringEnabled
-        ? "Daily RDAP checks are enabled. The first check is pending."
-        : "Automatic RDAP checks are off. You can still run a one-time check from the domain list.";
+        ? "Daily registration checks are enabled. The first check is pending."
+        : "Automatic registration checks are off. You can still run a one-time check from the domain list.";
   populateDomainGroups(domain);
   $("#domain-dialog-title").textContent = domain ? "Update domain" : "Add a domain";
   $("#domain-save-button").textContent = domain ? "Save changes" : "Save domain";
@@ -925,7 +926,7 @@ $("#domain-list").addEventListener("click", (event) => {
       body: "{}",
     }).then(async (result) => {
       await loadState();
-      showToast(`RDAP expiry: ${result.expiryDate} (${result.source}).`);
+      showToast(`Registration expiry: ${result.expiryDate} (${result.source}).`);
     }).catch(async (error) => {
       await loadState().catch((loadError) => showToast(loadError.message));
       showToast(error.message);

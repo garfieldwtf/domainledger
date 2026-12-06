@@ -147,10 +147,11 @@ test("supports domain metadata, reminders, CSV, renewals, audit, and full backup
   assert.equal(state.body.domains.find((domain) => domain.name === "feature.example").renewalHistory.length, 1);
 });
 
-test("checks registration expiry with RDAP and requires approval before changing the saved expiry", async (t) => {
+test("checks registration expiry with RDAP and WHOIS and requires approval before changing the saved expiry", async (t) => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "domain-ledger-rdap-"));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const rdapRequests = [];
+  const whoisRequests = [];
   const app = createApplication({
     dataDir,
     checkIntervalMs: 60_000,
@@ -159,15 +160,40 @@ test("checks registration expiry with RDAP and requires approval before changing
     rdapJsonFetcher: async (url) => {
       rdapRequests.push(url);
       if (url === "https://data.iana.org/rdap/dns.json") {
-        return { services: [[["example"], ["https://rdap.example/"]]] };
+        return { services: [
+          [["example"], ["https://rdap.example/"]],
+          [["org"], ["https://rdap.org.example/"]],
+        ] };
       }
       if (url === "https://rdap.example/domain/lookup.example") {
         return { events: [{ eventAction: "expiration", eventDate: "2028-09-10T00:00:00Z" }] };
+      }
+      if (url === "https://rdap.org.example/domain/lookup.org") {
+        return { events: [{ eventAction: "registration", eventDate: "2025-01-01T00:00:00Z" }] };
       }
       if (url === "https://rdap.nic.us/domain/lookup.us") {
         return { events: [{ eventAction: "expiration", eventDate: "2028-10-11T00:00:00Z" }] };
       }
       return { events: [{ eventAction: "registration", eventDate: "2025-01-01T00:00:00Z" }] };
+    },
+    whoisTextFetcher: async (hostname, query) => {
+      whoisRequests.push({ hostname, query });
+      if (hostname === "whois.iana.org" && query === "net") {
+        return "domain: net\nwhois: whois.verisign-grs.com\n";
+      }
+      if (hostname === "whois.verisign-grs.com" && query === "lookup.net") {
+        return "Domain Name: LOOKUP.NET\nRegistry Expiry Date: 2028-11-12T23:59:59Z\n";
+      }
+      if (hostname === "whois.iana.org" && query === "org") {
+        return "domain: org\nwhois: whois.publicinterestregistry.org\n";
+      }
+      if (hostname === "whois.publicinterestregistry.org" && query === "lookup.org") {
+        return "Domain Name: LOOKUP.ORG\nExpiration Date: 13-Feb-2029\n";
+      }
+      if (hostname === "whois.iana.org" && query === "biz") {
+        return "domain: biz\nwhois: 127.0.0.1\n";
+      }
+      return "No match for this query.\n";
     },
   });
   await app.start();
@@ -202,6 +228,7 @@ test("checks registration expiry with RDAP and requires approval before changing
   assert.equal(checked.response.status, 200);
   assert.equal(checked.body.expiryDate, "2028-09-10");
   assert.equal(checked.body.source, "rdap.example");
+  assert.equal(checked.body.protocol, "rdap");
   assert.equal(checked.body.domain.expiryDate, "2027-01-01");
   assert.deepEqual(rdapRequests, [
     "https://data.iana.org/rdap/dns.json",
@@ -217,6 +244,37 @@ test("checks registration expiry with RDAP and requires approval before changing
   assert.equal(usChecked.body.expiryDate, "2028-10-11");
   assert.equal(usChecked.body.source, "rdap.nic.us");
   assert.equal(rdapRequests.at(-1), "https://rdap.nic.us/domain/lookup.us");
+
+  const netDomain = await call("/api/domains", "POST", {
+    name: "lookup.net", expiryDate: "2027-01-01", price: 12, registrationExpiryMonitoringEnabled: false,
+  });
+  assert.equal(netDomain.response.status, 201);
+  const netChecked = await call(`/api/domains/${netDomain.body.id}/check-registration-expiry`, "POST", {});
+  assert.equal(netChecked.response.status, 200, JSON.stringify(netChecked.body));
+  assert.equal(netChecked.body.expiryDate, "2028-11-12");
+  assert.equal(netChecked.body.source, "whois.verisign-grs.com");
+  assert.equal(netChecked.body.protocol, "whois");
+  assert.deepEqual(whoisRequests.slice(0, 2), [
+    { hostname: "whois.iana.org", query: "net" },
+    { hostname: "whois.verisign-grs.com", query: "lookup.net" },
+  ]);
+
+  const orgDomain = await call("/api/domains", "POST", {
+    name: "lookup.org", expiryDate: "2027-01-01", price: 12, registrationExpiryMonitoringEnabled: false,
+  });
+  assert.equal(orgDomain.response.status, 201);
+  const orgChecked = await call(`/api/domains/${orgDomain.body.id}/check-registration-expiry`, "POST", {});
+  assert.equal(orgChecked.response.status, 200);
+  assert.equal(orgChecked.body.expiryDate, "2029-02-13");
+  assert.equal(orgChecked.body.protocol, "whois");
+
+  const unsafeDomain = await call("/api/domains", "POST", {
+    name: "lookup.biz", expiryDate: "2027-01-01", price: 12, registrationExpiryMonitoringEnabled: false,
+  });
+  const unsafeChecked = await call(`/api/domains/${unsafeDomain.body.id}/check-registration-expiry`, "POST", {});
+  assert.equal(unsafeChecked.response.status, 422);
+  assert.match(unsafeChecked.body.error, /valid WHOIS server/);
+  assert.equal(whoisRequests.some(({ hostname }) => hostname === "127.0.0.1"), false);
 
   const unsupported = await call("/api/domains", "POST", {
     name: "unsupported.invalid", expiryDate: "2027-01-01", price: 4,

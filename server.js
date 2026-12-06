@@ -237,6 +237,47 @@ function requestPublicHttpsJson(value, maxBytes = 1_000_000) {
   });
 }
 
+function requestPublicWhois(hostname, query, maxBytes = 250_000) {
+  const serverName = domainToASCII(String(hostname).trim().toLowerCase().replace(/\.$/, ""));
+  if (
+    !serverName ||
+    serverName.length > 253 ||
+    net.isIP(serverName) ||
+    serverName.split(".").some((label) => !/^(?!-)[a-z0-9-]{1,63}(?<!-)$/.test(label))
+  ) {
+    throw new Error("The WHOIS server name is invalid.");
+  }
+  if (typeof query !== "string" || !/^[a-z0-9.-]{1,253}$/i.test(query)) {
+    throw new Error("The WHOIS query is invalid.");
+  }
+  return dns.lookup(serverName, { all: true, verbatim: true }).then((addresses) => {
+    if (!addresses.length || addresses.some(({ address }) => !isPublicIpAddress(address))) {
+      throw new Error("WHOIS servers must resolve only to public IP addresses.");
+    }
+    return new Promise((resolve, reject) => {
+      const socket = net.connect({
+        host: addresses[0].address,
+        family: addresses[0].family,
+        port: 43,
+      });
+      const chunks = [];
+      let bytes = 0;
+      socket.setTimeout(8000, () => socket.destroy(new Error("WHOIS request timed out.")));
+      socket.on("connect", () => socket.end(`${query}\r\n`));
+      socket.on("data", (chunk) => {
+        bytes += chunk.length;
+        if (bytes > maxBytes) {
+          socket.destroy(new Error("WHOIS response is too large."));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      socket.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      socket.on("error", reject);
+    });
+  });
+}
+
 function parseCsv(text) {
   const rows = [];
   let row = [];
@@ -329,6 +370,7 @@ function normalizeDomainRecord(domain, validGroupIds) {
       ? domain.registrationExpiryCheckedAt
       : null,
     registrationExpirySource: String(domain.registrationExpirySource || "").slice(0, 253),
+    registrationExpiryProtocol: ["rdap", "whois"].includes(domain.registrationExpiryProtocol) ? domain.registrationExpiryProtocol : "",
     registrationExpiryCheckError: String(domain.registrationExpiryCheckError || "").slice(0, 300),
     renewalHistory,
   };
@@ -362,6 +404,7 @@ function createApplication({
   dataDir = path.join(ROOT, "data"),
   checkIntervalMs = 60 * 60 * 1000,
   rdapJsonFetcher = requestPublicHttpsJson,
+  whoisTextFetcher = requestPublicWhois,
   authUsername = process.env.APP_USERNAME || "admin",
   authPassword = process.env.APP_PASSWORD,
 } = {}) {
@@ -379,6 +422,7 @@ function createApplication({
   const loginInFlight = new Set();
   const sslChecksInFlight = new Set();
   const registrationChecksInFlight = new Map();
+  const whoisServerCache = new Map();
   let rdapBootstrap = null;
   let rdapBootstrapExpiresAt = 0;
   let data;
@@ -944,6 +988,29 @@ function createApplication({
     return rdapBootstrap;
   }
 
+  async function getWhoisServer(tld) {
+    const cached = whoisServerCache.get(tld);
+    if (cached && cached.expiresAt > Date.now()) return cached.hostname;
+    const response = await whoisTextFetcher("whois.iana.org", tld);
+    const referredHost = typeof response === "string" ? response.match(/^whois:\s*(\S+)/im)?.[1] : null;
+    const hostname = referredHost
+      ? domainToASCII(referredHost.toLowerCase().replace(/\.$/, ""))
+      : "";
+    if (
+      !hostname ||
+      hostname.length > 253 ||
+      net.isIP(hostname) ||
+      hostname.split(".").some((label) => !/^(?!-)[a-z0-9-]{1,63}(?<!-)$/.test(label))
+    ) {
+      throw new Error(`IANA does not list a valid WHOIS server for .${tld}.`);
+    }
+    whoisServerCache.set(tld, {
+      hostname,
+      expiresAt: Date.now() + REGISTRATION_EXPIRY_CHECK_INTERVAL_MS,
+    });
+    return hostname;
+  }
+
   async function rdapEndpointForDomain(domainName) {
     const tld = domainName.split(".").at(-1);
     const bootstrap = await getRdapBootstrap();
@@ -993,6 +1060,80 @@ function createApplication({
     return dates.at(-1);
   }
 
+  function expiryFromWhoisResponse(response) {
+    if (typeof response !== "string" || !response.trim()) {
+      throw new Error("WHOIS response is empty.");
+    }
+    const months = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+    function parseWhoisDate(value) {
+      let match = value.match(/\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?=$|[\sT])/i);
+      if (match) {
+        return validExpiryParts(match[1], match[2], match[3]);
+      }
+      match = value.match(/\b(\d{4})(\d{2})(\d{2})\b/);
+      if (match) {
+        return validExpiryParts(match[1], match[2], match[3]);
+      }
+      match = value.match(/\b(\d{1,2})[\s-]+([a-z]{3,9})[\s,-]+(\d{4})\b/i) ||
+        value.match(/\b([a-z]{3,9})[\s-]+(\d{1,2}),?[\s-]+(\d{4})\b/i);
+      if (!match) return null;
+      const monthName = match[1].match(/^[a-z]+$/i) ? match[1] : match[2];
+      const month = months.findIndex((name) => name.startsWith(monthName.toLowerCase())) + 1;
+      const day = monthName === match[1] ? match[2] : match[1];
+      return month ? validExpiryParts(match[3], month, day) : null;
+    }
+    function validExpiryParts(year, month, day) {
+      const normalized = `${year}-${String(Number(month)).padStart(2, "0")}-${String(Number(day)).padStart(2, "0")}`;
+      try {
+        return parseExpiry(normalized);
+      } catch {
+        return null;
+      }
+    }
+    const dates = response.split(/\r?\n/).flatMap((line) => {
+      const field = line.match(/^\s*([^:]+)\s*:\s*(.*?)\s*$/);
+      if (!field) return [];
+      const name = field[1].trim().toLowerCase();
+      if (!/(expir|expiry|paid.?till)/.test(name)) return [];
+      const date = parseWhoisDate(field[2]);
+      if (!date) return [];
+      const priority = /registry/.test(name) ? 0
+        : /domain/.test(name) || /^(expiration|expiry)( date)?$/.test(name) ? 1
+          : /registrar/.test(name) ? 2
+            : /paid.?till/.test(name) ? 3 : 4;
+      return [{ date, priority }];
+    }).sort((left, right) => left.priority - right.priority || right.date.localeCompare(left.date));
+    if (!dates.length) throw new Error("WHOIS response does not include a valid domain expiry date.");
+    return dates[0].date;
+  }
+
+  async function lookupRegistrationExpiry(domainName) {
+    let rdapError;
+    try {
+      const endpoint = await rdapEndpointForDomain(domainName);
+      const response = await rdapJsonFetcher(endpoint.toString());
+      return {
+        expiryDate: expiryFromRdapResponse(response),
+        source: endpoint.hostname,
+        protocol: "rdap",
+      };
+    } catch (error) {
+      rdapError = error;
+    }
+    try {
+      const tld = domainName.split(".").at(-1);
+      const whoisServer = await getWhoisServer(tld);
+      const response = await whoisTextFetcher(whoisServer, domainName);
+      return {
+        expiryDate: expiryFromWhoisResponse(response),
+        source: whoisServer,
+        protocol: "whois",
+      };
+    } catch (whoisError) {
+      throw new Error(`RDAP lookup failed: ${rdapError.message} WHOIS fallback failed: ${whoisError.message}`);
+    }
+  }
+
   async function checkRegistrationExpiry(domain, { force = false, now = new Date() } = {}) {
     const inFlight = registrationChecksInFlight.get(domain.id);
     if (inFlight) return inFlight;
@@ -1003,28 +1144,28 @@ function createApplication({
     const checkedDomainName = domain.name;
     const operation = (async () => {
       try {
-        const endpoint = await rdapEndpointForDomain(checkedDomainName);
-        const rdapResponse = await rdapJsonFetcher(endpoint.toString());
-        const expiryDate = expiryFromRdapResponse(rdapResponse);
+        const result = await lookupRegistrationExpiry(checkedDomainName);
         if (domain.name !== checkedDomainName) {
           throw new Error("Domain name changed during the lookup; run another check.");
         }
-        domain.registrationExpiryDate = expiryDate;
-        domain.registrationExpirySource = endpoint.hostname;
+        domain.registrationExpiryDate = result.expiryDate;
+        domain.registrationExpirySource = result.source;
+        domain.registrationExpiryProtocol = result.protocol;
         domain.registrationExpiryCheckError = "";
         domain.registrationExpiryCheckedAt = new Date().toISOString();
         await saveData();
-        return { expiryDate, source: endpoint.hostname };
+        return result;
       } catch (error) {
         if (domain.name !== checkedDomainName) {
           domain.registrationExpiryDate = null;
           domain.registrationExpiryCheckedAt = null;
           domain.registrationExpirySource = "";
+          domain.registrationExpiryProtocol = "";
           domain.registrationExpiryCheckError = "Domain name changed during the lookup; run another check.";
           await saveData();
           throw new Error(domain.registrationExpiryCheckError);
         }
-        domain.registrationExpiryCheckError = String(error.message || "RDAP lookup failed.").slice(0, 300);
+        domain.registrationExpiryCheckError = String(error.message || "Registration expiry lookup failed.").slice(0, 300);
         domain.registrationExpiryCheckedAt = new Date().toISOString();
         await saveData();
         throw error;
@@ -1336,6 +1477,7 @@ function createApplication({
             registrationExpiryDate: null,
             registrationExpiryCheckedAt: null,
             registrationExpirySource: "",
+            registrationExpiryProtocol: "",
             registrationExpiryCheckError: "",
             renewalHistory: [],
           };
@@ -1560,6 +1702,7 @@ function createApplication({
         registrationExpiryDate: null,
         registrationExpiryCheckedAt: null,
         registrationExpirySource: "",
+        registrationExpiryProtocol: "",
         registrationExpiryCheckError: "",
         renewalHistory: [],
       };
@@ -1620,6 +1763,7 @@ function createApplication({
           domain: publicDomain(domain, user),
           expiryDate: result.expiryDate,
           source: domain.registrationExpirySource,
+          protocol: domain.registrationExpiryProtocol,
         });
       } catch (error) {
         return sendJson(response, 422, { error: error.message, domain: publicDomain(domain, user) });
@@ -1638,7 +1782,7 @@ function createApplication({
       const lastCheckedAt = Date.parse(domain.registrationExpiryCheckedAt || "");
       if (domain.registrationExpiryCheckError || !Number.isFinite(lastCheckedAt) ||
           lastCheckedAt < Date.now() - REGISTRATION_EXPIRY_CHECK_INTERVAL_MS) {
-        return sendJson(response, 409, { error: "The RDAP result is stale or failed. Check expiry again before applying it." });
+        return sendJson(response, 409, { error: "The registration expiry result is stale or failed. Check expiry again before applying it." });
       }
       const previousExpiry = domain.expiryDate;
       domain.expiryDate = domain.registrationExpiryDate;
@@ -1677,6 +1821,7 @@ function createApplication({
         domain.registrationExpiryDate = null;
         domain.registrationExpiryCheckedAt = null;
         domain.registrationExpirySource = "";
+        domain.registrationExpiryProtocol = "";
         domain.registrationExpiryCheckError = "";
       }
       if (changedFields.length) recordAudit(user, "updated domain", domain, changedFields);
