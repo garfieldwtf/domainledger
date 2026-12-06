@@ -20,6 +20,7 @@ const MAX_LOGIN_ATTEMPTS = 5;
 const SSL_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const REGISTRATION_EXPIRY_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const RDAP_BOOTSTRAP_URL = "https://data.iana.org/rdap/dns.json";
+const RDAP_TLD_FALLBACKS = Object.freeze({ us: "https://rdap.nic.us/" });
 const MAX_AUDIT_ENTRIES = 1000;
 const USERNAME_PATTERN = /^[a-z0-9][a-z0-9._-]{2,31}$/;
 const GROUP_NAME_MAX_LENGTH = 50;
@@ -950,8 +951,9 @@ function createApplication({
       Array.isArray(item) && Array.isArray(item[0]) &&
       item[0].some((candidate) => String(candidate).toLowerCase() === tld) && Array.isArray(item[1]),
     );
-    if (!service) throw new Error(`No RDAP service is listed for .${tld}.`);
-    const endpoint = service[1].find((candidate) => {
+    const endpoints = service?.[1] || (Object.hasOwn(RDAP_TLD_FALLBACKS, tld) ? [RDAP_TLD_FALLBACKS[tld]] : null);
+    if (!endpoints) throw new Error(`No RDAP service is listed for .${tld}.`);
+    const endpoint = endpoints.find((candidate) => {
       if (typeof candidate !== "string") return false;
       try {
         return new URL(candidate).protocol === "https:";

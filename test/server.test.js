@@ -164,6 +164,9 @@ test("checks registration expiry with RDAP and requires approval before changing
       if (url === "https://rdap.example/domain/lookup.example") {
         return { events: [{ eventAction: "expiration", eventDate: "2028-09-10T00:00:00Z" }] };
       }
+      if (url === "https://rdap.nic.us/domain/lookup.us") {
+        return { events: [{ eventAction: "expiration", eventDate: "2028-10-11T00:00:00Z" }] };
+      }
       return { events: [{ eventAction: "registration", eventDate: "2025-01-01T00:00:00Z" }] };
     },
   });
@@ -204,6 +207,16 @@ test("checks registration expiry with RDAP and requires approval before changing
     "https://data.iana.org/rdap/dns.json",
     "https://rdap.example/domain/lookup.example",
   ]);
+
+  const usDomain = await call("/api/domains", "POST", {
+    name: "lookup.us", expiryDate: "2027-01-01", price: 12, registrationExpiryMonitoringEnabled: false,
+  });
+  assert.equal(usDomain.response.status, 201);
+  const usChecked = await call(`/api/domains/${usDomain.body.id}/check-registration-expiry`, "POST", {});
+  assert.equal(usChecked.response.status, 200);
+  assert.equal(usChecked.body.expiryDate, "2028-10-11");
+  assert.equal(usChecked.body.source, "rdap.nic.us");
+  assert.equal(rdapRequests.at(-1), "https://rdap.nic.us/domain/lookup.us");
 
   const unsupported = await call("/api/domains", "POST", {
     name: "unsupported.invalid", expiryDate: "2027-01-01", price: 4,

@@ -48,7 +48,7 @@ Use CSV export for a spreadsheet-friendly copy of the domains you can access. CS
 
 SSL certificate checks are off by default for every domain. Enable the option on a domain to check its certificate expiry daily and send alerts using that domain's reminder days and channels. Checks use port 443 only, reject domains resolving to any non-public IP address, and pin the TLS connection to the resolved public address.
 
-Registration expiry checks are also opt-in per domain. When enabled, the server uses IANA's RDAP bootstrap registry to find the domain's authoritative RDAP service and checks once per day; **Check expiry** runs a one-time check. RDAP support and expiry data vary by top-level domain. The detected date and source are shown separately and do not silently replace your saved expiry; use **Apply RDAP date** when you confirm it. A lookup sends the domain name to IANA and the selected registry's RDAP service.
+Registration expiry checks are also opt-in per domain. When enabled, the server uses IANA's RDAP bootstrap registry to find the domain's authoritative RDAP service and checks once per day; `.us` uses `https://rdap.nic.us/` because it is not listed in IANA's bootstrap registry. **Check expiry** runs a one-time check. RDAP support and expiry data vary by top-level domain. The detected date and source are shown separately and do not silently replace your saved expiry; use **Apply RDAP date** when you confirm it. A lookup sends the domain name to IANA and the selected registry's RDAP service.
 
 The activity log records recent domain, renewal, user, group, and settings changes. Users see domain events only for domains they can access; account/group administration events are admin-only.
 
