@@ -94,9 +94,30 @@
               </div>
               <label class="search-box"><span>⌕</span><input id="domain-search" type="search" placeholder="Search domains..." aria-label="Search domains"></label>
             </div>
+            <div class="domain-toolbar">
+              <label class="compact-filter">Group<select id="group-filter"><option value="">All groups</option></select></label>
+              <label class="compact-filter">Expiry<select id="expiry-filter"><option value="all">Any date</option><option value="soon">Within 30 days</option><option value="overdue">Overdue</option></select></label>
+              <label class="compact-filter">Auto-renew<select id="auto-renew-filter"><option value="all">Any status</option><option value="on">On</option><option value="off">Off</option><option value="unknown">Unknown</option></select></label>
+              <label class="compact-filter">SSL<select id="ssl-filter"><option value="all">Any status</option><option value="enabled">Monitoring</option><option value="disabled">Not monitored</option><option value="soon">Expires within 30 days</option></select></label>
+              <label class="compact-filter">Sort by<select id="sort-by"><option value="expiryDate">Expiry date</option><option value="name">Domain name</option><option value="price">Renewal cost</option><option value="registrar">Registrar</option><option value="sslExpiryDate">SSL expiry</option></select></label>
+              <button type="button" class="button button-quiet" id="sort-direction" aria-label="Reverse sort order">↑</button>
+              <button type="button" class="button button-quiet" id="export-domains-button">Export CSV</button>
+              <button type="button" class="button button-quiet hidden" id="import-domains-button">Import CSV</button>
+              <button type="button" class="button button-quiet hidden" id="backup-button">Backups</button>
+              <button type="button" class="button button-quiet" id="audit-log-button">Activity log</button>
+              <input class="hidden" id="csv-import-file" type="file" accept=".csv,text/csv">
+            </div>
+            <div class="bulk-toolbar hidden" id="bulk-toolbar">
+              <span><strong id="selected-domain-count">0</strong> selected</span>
+              <label class="compact-filter">Auto-renew<select id="bulk-auto-renew"><option value="unchanged">No change</option><option value="true">On</option><option value="false">Off</option><option value="null">Unknown</option></select></label>
+              <label class="compact-filter">Registrar<input id="bulk-registrar" type="text" maxlength="120" placeholder="Leave blank to skip"></label>
+              <button type="button" class="button button-quiet" id="export-selected-button">Export selected</button>
+              <button type="button" class="button button-primary" id="apply-bulk-button">Apply</button>
+              <button type="button" class="row-action" id="clear-selection-button">Clear</button>
+            </div>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>DOMAIN</th><th>RENEWAL DATE</th><th>TIME LEFT</th><th>RENEWAL COST</th><th></th></tr></thead>
+                <thead><tr><th class="select-column"><input id="select-all-domains" type="checkbox" aria-label="Select manageable domains"></th><th>DOMAIN</th><th>REGISTRAR</th><th>RENEWAL DATE</th><th>TIME LEFT</th><th>RENEWAL COST</th><th>AUTO-RENEW</th><th>SSL CERTIFICATE</th><th></th></tr></thead>
                 <tbody id="domain-list"></tbody>
               </table>
               <div class="empty-state" id="empty-state">
@@ -127,7 +148,27 @@
           <label class="field-label">Next expiry date <span class="required">*</span><input name="expiryDate" type="date" required></label>
           <label class="field-label">Renewal price <span class="required">*</span><span class="price-input"><span id="price-currency">$</span><input name="price" type="number" min="0" step="0.01" placeholder="18.99" required></span></label>
         </div>
+        <div class="form-row">
+          <label class="field-label">Registrar<input name="registrar" type="text" maxlength="120" placeholder="e.g. Example Registrar"></label>
+          <label class="field-label">Auto-renew<select name="autoRenew"><option value="">Unknown</option><option value="true">On</option><option value="false">Off</option></select></label>
+        </div>
+        <div class="form-row">
+          <label class="field-label">Renewal URL<input name="renewalUrl" type="url" maxlength="2000" placeholder="https://registrar.example/domains"></label>
+          <label class="field-label">Responsible contact<input name="responsible" type="text" maxlength="120" placeholder="Name or email"></label>
+        </div>
         <label class="field-label">Notes <span class="optional">(optional)</span><textarea name="notes" rows="2" maxlength="500" placeholder="Registrar, plan, or anything worth remembering"></textarea></label>
+        <fieldset class="group-role-fieldset"><legend class="field-label">Reminder preferences</legend>
+          <label class="checkbox-line"><input name="useGlobalReminders" type="checkbox" checked> Use global reminder days and channels</label>
+          <div class="reminder-overrides hidden" id="domain-reminder-overrides">
+            <div class="reminder-options" id="domain-reminder-days"></div>
+            <div class="reminder-options" id="domain-reminder-channels"></div>
+            <p class="field-hint">Selected channels use the global email and Telegram destinations.</p>
+          </div>
+        </fieldset>
+        <fieldset class="group-role-fieldset"><legend class="field-label">SSL certificate</legend>
+          <label class="checkbox-line"><input name="sslMonitoringEnabled" type="checkbox"> Check certificate expiry daily</label>
+          <p class="field-hint" id="ssl-domain-status">Monitoring is off for this domain. Checks only use public HTTPS addresses.</p>
+        </fieldset>
         <fieldset class="group-role-fieldset hidden" id="domain-group-fieldset"><legend class="field-label">Groups with access</legend><div class="group-role-options" id="domain-group-options"></div><p class="field-hint">Only selected groups can view this domain. Group managers can edit its details.</p></fieldset>
         <p class="form-error hidden" id="domain-error" role="alert"></p>
         <div class="modal-actions"><button type="button" class="button button-quiet" data-close="domain-dialog">Cancel</button><button type="submit" class="button button-primary" id="domain-save-button">Save domain</button></div>
@@ -209,6 +250,52 @@
           <div class="modal-actions"><button type="button" class="button button-quiet" id="group-cancel-button">Clear</button><button type="submit" class="button button-primary" id="group-save-button">Add group</button></div>
         </form>
         <div class="management-list"><h3>Current groups</h3><div id="group-list"></div></div>
+      </div>
+    </dialog>
+
+    <dialog id="renewal-dialog" class="modal">
+      <form id="renewal-form">
+        <div class="modal-header"><div><p class="eyebrow">RENEWAL HISTORY</p><h2>Record renewal</h2><p class="modal-intro" id="renewal-domain-name"></p></div><button type="button" class="close-button" data-close="renewal-dialog" aria-label="Close">×</button></div>
+        <input type="hidden" name="id">
+        <div class="form-row"><label class="field-label">Renewed on<input name="renewedOn" type="date" required></label><label class="field-label">New expiry date<input name="newExpiryDate" type="date" required></label></div>
+        <label class="field-label">Renewal cost<input name="cost" type="number" min="0" step="0.01" required></label>
+        <label class="field-label">Note<textarea name="note" rows="2" maxlength="500" placeholder="Optional receipt or renewal details"></textarea></label>
+        <p class="form-error hidden" id="renewal-error" role="alert"></p>
+        <div class="modal-actions"><button type="button" class="button button-quiet" data-close="renewal-dialog">Cancel</button><button type="submit" class="button button-primary" id="renewal-save-button">Save renewal</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="renewal-history-dialog" class="modal settings-modal">
+      <div class="management-content">
+        <div class="modal-header"><div><p class="eyebrow">DOMAIN HISTORY</p><h2>Renewals</h2><p class="modal-intro" id="renewal-history-domain"></p></div><button type="button" class="close-button" data-close="renewal-history-dialog" aria-label="Close">×</button></div>
+        <div id="renewal-history-list" class="management-list"></div>
+      </div>
+    </dialog>
+
+    <dialog id="audit-dialog" class="modal settings-modal">
+      <div class="management-content">
+        <div class="modal-header"><div><p class="eyebrow">RECENT CHANGES</p><h2>Activity log</h2><p class="modal-intro">Changes to domains you can access, including who made them.</p></div><button type="button" class="close-button" data-close="audit-dialog" aria-label="Close">×</button></div>
+        <div id="audit-list" class="management-list"></div>
+      </div>
+    </dialog>
+
+    <dialog id="backup-dialog" class="modal settings-modal">
+      <div class="management-content">
+        <div class="modal-header"><div><p class="eyebrow">ADMIN BACKUP</p><h2>Backup and restore</h2><p class="modal-intro">Full backups include users, password hashes, groups, notification credentials, domains, and history. Store backup files securely.</p></div><button type="button" class="close-button" data-close="backup-dialog" aria-label="Close">×</button></div>
+        <button type="button" class="button button-primary" id="download-backup-button">Download full backup</button>
+        <label class="field-label">Restore from backup<input id="backup-file" type="file" accept=".json,application/json"></label>
+        <p class="field-hint">Restore replaces all current app data and signs out other users. Only a backup containing this main admin account can be restored.</p>
+        <p class="form-error hidden" id="backup-error" role="alert"></p>
+        <div class="modal-actions"><button type="button" class="button button-danger" id="restore-backup-button" disabled>Restore backup</button></div>
+      </div>
+    </dialog>
+
+    <dialog id="import-results-dialog" class="modal settings-modal">
+      <div class="management-content">
+        <div class="modal-header"><div><p class="eyebrow">CSV IMPORT</p><h2>Import results</h2></div><button type="button" class="close-button" data-close="import-results-dialog" aria-label="Close">×</button></div>
+        <p id="import-summary" class="modal-intro"></p>
+        <div id="import-errors" class="management-list"></div>
+        <div class="modal-actions"><button type="button" class="button button-quiet" data-close="import-results-dialog">Done</button></div>
       </div>
     </dialog>
 

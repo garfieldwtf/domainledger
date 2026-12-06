@@ -38,9 +38,23 @@ The app checks for due reminders at startup and hourly. Each successful channel/
 
 For Telegram, create a bot with BotFather and obtain the target chat ID. The bot must be able to message that chat. For email, use an SMTP provider's host, port, TLS mode, username, and app password as applicable.
 
+## Domain management
+
+Each domain can also store its registrar, renewal link, auto-renew status, and responsible contact. Use **Record renewal** after a renewal to update the current expiry and price while adding an entry to that domain's renewal history; ordinary edits do not create renewal-history entries.
+
+Reminder days and channels can be overridden per domain, or inherited from the global settings. Per-domain channel choices still use the global email and Telegram destinations. The domain list supports search, group/expiry/auto-renew/SSL filters, sorting, and bulk auto-renew or registrar updates.
+
+Use CSV export for a spreadsheet-friendly copy of the domains you can access. CSV import requires `name`, `expiryDate`, and `price` columns; other supported columns are `notes`, `registrar`, `renewalUrl`, `autoRenew`, `responsible`, `groupIds`, `reminderDays`, `notificationChannels`, and `sslMonitoringEnabled`. Separate multiple group IDs, reminder days, or channels with `|`. Import merges new domains, skips duplicates, and reports invalid rows. Group managers may assign imported domains only to groups they manage.
+
+SSL certificate checks are off by default for every domain. Enable the option on a domain to check its certificate expiry daily and send alerts using that domain's reminder days and channels. Checks use port 443 only, reject domains resolving to any non-public IP address, and pin the TLS connection to the resolved public address.
+
+The activity log records recent domain, renewal, user, group, and settings changes. Users see domain events only for domains they can access; account/group administration events are admin-only.
+
+Main admins can download or restore a full backup from **Backups**. A backup contains all app data, including notification credentials and password hashes; protect it like a secret. Restore replaces the current data and requires the currently signed-in main admin account to exist in the backup.
+
 ## Data and deployment
 
-Notification credentials, user accounts, group assignments, and domain data are saved in the local JSON file; restrict access to the server and its `data/` directory. Back up `data/tracker.json` to preserve your domain list, settings, and access configuration.
+The app uses a JSON file (`data/tracker.json`), not a SQL database. Notification credentials, user accounts, group assignments, domain data, renewal history, and audit entries are stored there; restrict access to the server and its `data/` directory. The store is intended for one Node.js instance with persistent disk, not multiple replicas sharing the same file. Back up `data/tracker.json` or use the admin backup feature to preserve your data.
 
 ## Tests
 

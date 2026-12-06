@@ -1,17 +1,23 @@
 const fs = require("node:fs/promises");
+const dns = require("node:dns/promises");
 const http = require("node:http");
+const net = require("node:net");
 const path = require("node:path");
 const { promisify } = require("node:util");
 const { randomBytes, randomUUID, scrypt, timingSafeEqual } = require("node:crypto");
 const { domainToASCII } = require("node:url");
+const tls = require("node:tls");
 const nodemailer = require("nodemailer");
 
 const ROOT = __dirname;
 const DEFAULT_REMINDERS = [30, 15, 10, 5, 3, 1, 0];
+const DEFAULT_CHANNELS = ["email", "telegram"];
 const scryptAsync = promisify(scrypt);
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 5;
+const SSL_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const MAX_AUDIT_ENTRIES = 1000;
 const USERNAME_PATTERN = /^[a-z0-9][a-z0-9._-]{2,31}$/;
 const GROUP_NAME_MAX_LENGTH = 50;
 const MIME_TYPES = {
@@ -47,6 +53,7 @@ function defaultData() {
       },
     },
     history: [],
+    auditLog: [],
   };
 }
 
@@ -115,6 +122,160 @@ function validatePrice(value) {
   return Math.round(price * 100) / 100;
 }
 
+function validateReminderDays(value, allowEmpty = true) {
+  if (!Array.isArray(value)) throw new Error("Reminder days must be a list.");
+  const days = [...new Set(value.map(Number))].sort((a, b) => b - a);
+  if ((!allowEmpty && !days.length) || days.some((day) => !DEFAULT_REMINDERS.includes(day))) {
+    throw new Error("Choose from the available reminder dates.");
+  }
+  return days;
+}
+
+function validateNotificationChannels(value, allowEmpty = true) {
+  if (!Array.isArray(value)) throw new Error("Notification channels must be a list.");
+  const channels = [...new Set(value)];
+  if ((!allowEmpty && !channels.length) || channels.some((channel) => !DEFAULT_CHANNELS.includes(channel))) {
+    throw new Error("Choose email and/or Telegram.");
+  }
+  return channels;
+}
+
+function normalizeRenewalUrl(value) {
+  const candidate = typeof value === "string" ? value.trim() : "";
+  if (!candidate) return "";
+  if (candidate.length > 2000) throw new Error("Renewal URL must be 2000 characters or fewer.");
+  let url;
+  try {
+    url = new URL(candidate);
+  } catch {
+    throw new Error("Enter a valid renewal URL.");
+  }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+    throw new Error("Renewal URL must use HTTP or HTTPS and cannot contain credentials.");
+  }
+  return url.toString();
+}
+
+function isPublicIpAddress(address) {
+  const family = net.isIP(address);
+  if (family === 4) {
+    const [a, b, c] = address.split(".").map(Number);
+    if (
+      a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 192 && b === 0 && c === 0) ||
+      (a === 192 && b === 0 && c === 2) ||
+      (a === 192 && b === 88 && c === 99) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      (a === 198 && b === 51 && c === 100) ||
+      (a === 203 && b === 0 && c === 113)
+    ) return false;
+    return true;
+  }
+  if (family !== 6) return false;
+  const normalized = address.toLowerCase();
+  const [first = "0", second = "0"] = normalized.split(":");
+  const firstWord = Number.parseInt(first || "0", 16);
+  const secondWord = Number.parseInt(second || "0", 16);
+  if (firstWord < 0x2000 || firstWord > 0x3fff) return false;
+  if (firstWord === 0x2001 && (secondWord <= 0x01ff || secondWord === 0x0db8)) return false;
+  if (firstWord === 0x2002 || firstWord === 0x3fff) return false;
+  return true;
+}
+
+function parseCsv(text) {
+  const rows = [];
+  let row = [];
+  let field = "";
+  let quoted = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (quoted) {
+      if (character === '"' && text[index + 1] === '"') {
+        field += '"';
+        index += 1;
+      } else if (character === '"') {
+        quoted = false;
+      } else {
+        field += character;
+      }
+    } else if (character === '"' && field === "") {
+      quoted = true;
+    } else if (character === ",") {
+      row.push(field);
+      field = "";
+    } else if (character === "\n" || character === "\r") {
+      if (character === "\r" && text[index + 1] === "\n") index += 1;
+      row.push(field);
+      if (row.some((value) => value !== "")) rows.push(row);
+      row = [];
+      field = "";
+    } else {
+      field += character;
+    }
+  }
+  if (quoted) throw new Error("CSV contains an unclosed quoted field.");
+  row.push(field);
+  if (row.some((value) => value !== "")) rows.push(row);
+  if (!rows.length) throw new Error("CSV file is empty.");
+  const headers = rows.shift().map((header) => header.trim());
+  if (new Set(headers).size !== headers.length || headers.some((header) => !header)) {
+    throw new Error("CSV must have unique, non-empty column names.");
+  }
+  return rows.map((values) => Object.fromEntries(headers.map((header, index) => [header, values[index] || ""])));
+}
+
+function encodeCsvField(value) {
+  const text = value == null ? "" : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+function normalizeDomainRecord(domain, validGroupIds) {
+  if (!domain || typeof domain !== "object" || Array.isArray(domain)) {
+    throw new Error("Stored domain record is invalid.");
+  }
+  const renewalHistory = Array.isArray(domain.renewalHistory)
+    ? domain.renewalHistory.map((renewal) => ({
+      id: String(renewal.id || randomUUID()),
+      renewedOn: parseExpiry(renewal.renewedOn),
+      previousExpiryDate: parseExpiry(renewal.previousExpiryDate),
+      newExpiryDate: parseExpiry(renewal.newExpiryDate),
+      cost: validatePrice(renewal.cost),
+      note: String(renewal.note || "").slice(0, 500),
+      recordedBy: String(renewal.recordedBy || "Unknown").slice(0, 64),
+      createdAt: typeof renewal.createdAt === "string" ? renewal.createdAt : new Date().toISOString(),
+    }))
+    : [];
+  const reminderDays = domain.reminderDays == null ? null : validateReminderDays(domain.reminderDays);
+  const notificationChannels = domain.notificationChannels == null
+    ? null
+    : validateNotificationChannels(domain.notificationChannels);
+  return {
+    ...domain,
+    name: normalizeDomain(domain.name),
+    expiryDate: parseExpiry(domain.expiryDate),
+    price: validatePrice(domain.price),
+    notes: String(domain.notes || "").slice(0, 500),
+    registrar: String(domain.registrar || "").trim().slice(0, 120),
+    renewalUrl: normalizeRenewalUrl(domain.renewalUrl),
+    autoRenew: typeof domain.autoRenew === "boolean" ? domain.autoRenew : null,
+    responsible: String(domain.responsible || "").trim().slice(0, 120),
+    groupIds: Array.isArray(domain.groupIds) ? domain.groupIds.filter((id) => validGroupIds.has(id)) : [],
+    reminderDays,
+    notificationChannels,
+    sslMonitoringEnabled: domain.sslMonitoringEnabled === true,
+    sslExpiryDate: domain.sslExpiryDate ? parseExpiry(domain.sslExpiryDate) : null,
+    sslLastCheckedAt: typeof domain.sslLastCheckedAt === "string" && Number.isFinite(Date.parse(domain.sslLastCheckedAt))
+      ? domain.sslLastCheckedAt
+      : null,
+    sslLastError: String(domain.sslLastError || "").slice(0, 300),
+    renewalHistory,
+  };
+}
+
 function safeSettings(settings) {
   const { email, telegram, ...rest } = settings;
   return {
@@ -157,6 +318,7 @@ function createApplication({
   const sessions = new Map();
   const loginAttempts = new Map();
   const loginInFlight = new Set();
+  const sslChecksInFlight = new Set();
   let data;
   let saveChain = Promise.resolve();
   let bootstrapPasswordHash;
@@ -298,13 +460,19 @@ function createApplication({
       data.users = [];
       needsSave = true;
     }
+    if (!Array.isArray(data.history)) {
+      data.history = [];
+      needsSave = true;
+    }
+    if (!Array.isArray(data.auditLog)) {
+      data.auditLog = [];
+      needsSave = true;
+    }
     const validGroupIds = new Set(data.groups.map((group) => group.id));
     data.domains = data.domains.map((domain) => {
-      const groupIds = Array.isArray(domain.groupIds)
-        ? domain.groupIds.filter((id) => validGroupIds.has(id))
-        : [];
-      if (!Array.isArray(domain.groupIds) || groupIds.length !== domain.groupIds.length) needsSave = true;
-      return { ...domain, groupIds };
+      const normalized = normalizeDomainRecord(domain, validGroupIds);
+      if (JSON.stringify(normalized) !== JSON.stringify(domain)) needsSave = true;
+      return normalized;
     });
 
     const seenUsernames = new Set();
@@ -417,6 +585,8 @@ function createApplication({
       ...domain,
       groupIds: visibleGroupIds,
       groupNames: visibleGroupIds.map((id) => data.groups.find((group) => group.id === id)?.name).filter(Boolean),
+      effectiveReminderDays: reminderDaysFor(domain),
+      effectiveNotificationChannels: notificationChannelsFor(domain),
       canManage: canManageDomain(user, domain),
     };
   }
@@ -459,16 +629,74 @@ function createApplication({
     return groupIds;
   }
 
+  function normalizeDomainFields(input, existingDomain = null) {
+    const autoRenew = input.autoRenew === undefined ? existingDomain?.autoRenew ?? null : input.autoRenew;
+    if (autoRenew !== null && typeof autoRenew !== "boolean") {
+      throw new Error("Auto-renew must be enabled, disabled, or unknown.");
+    }
+    const sslMonitoringEnabled = input.sslMonitoringEnabled === undefined
+      ? Boolean(existingDomain?.sslMonitoringEnabled)
+      : input.sslMonitoringEnabled;
+    if (typeof sslMonitoringEnabled !== "boolean") throw new Error("Choose whether SSL monitoring is enabled.");
+    const reminderDays = input.reminderDays === undefined
+      ? existingDomain?.reminderDays ?? null
+      : input.reminderDays === null ? null : validateReminderDays(input.reminderDays);
+    const notificationChannels = input.notificationChannels === undefined
+      ? existingDomain?.notificationChannels ?? null
+      : input.notificationChannels === null ? null : validateNotificationChannels(input.notificationChannels);
+    const registrar = String(input.registrar ?? existingDomain?.registrar ?? "").trim();
+    const responsible = String(input.responsible ?? existingDomain?.responsible ?? "").trim();
+    if (registrar.length > 120 || responsible.length > 120) {
+      throw new Error("Registrar and contact fields must be 120 characters or fewer.");
+    }
+    return {
+      name: normalizeDomain(input.name ?? existingDomain?.name),
+      expiryDate: parseExpiry(input.expiryDate ?? existingDomain?.expiryDate),
+      price: validatePrice(input.price ?? existingDomain?.price),
+      notes: String(input.notes ?? existingDomain?.notes ?? "").trim().slice(0, 500),
+      registrar,
+      renewalUrl: normalizeRenewalUrl(input.renewalUrl ?? existingDomain?.renewalUrl),
+      autoRenew,
+      responsible,
+      reminderDays,
+      notificationChannels,
+      sslMonitoringEnabled,
+    };
+  }
+
   function recordHistory(entry) {
     data.history.unshift({ id: randomUUID(), at: new Date().toISOString(), ...entry });
     data.history = data.history.slice(0, 100);
   }
 
-  async function sendEmail(domain, days) {
+  function recordAudit(user, action, domain = null, details = []) {
+    data.auditLog.unshift({
+      id: randomUUID(),
+      at: new Date().toISOString(),
+      actorId: user.id,
+      actor: user.username,
+      action,
+      domainId: domain?.id || null,
+      domain: domain?.name || null,
+      details: details.filter(Boolean).slice(0, 12),
+    });
+    data.auditLog = data.auditLog.slice(0, MAX_AUDIT_ENTRIES);
+  }
+
+  function reminderDaysFor(domain) {
+    return domain.reminderDays ?? data.settings.reminders;
+  }
+
+  function notificationChannelsFor(domain) {
+    return domain.notificationChannels ?? DEFAULT_CHANNELS;
+  }
+
+  async function sendEmail(domain, days, kind = "domain") {
     const config = data.settings.email;
     if (!config.enabled || !config.host || !config.from || !config.to) return false;
     if (config.user && !config.password) return false;
 
+    const expiryDate = kind === "ssl" ? domain.sslExpiryDate : domain.expiryDate;
     const transporter = nodemailer.createTransport({
       host: config.host,
       port: config.port,
@@ -479,27 +707,34 @@ function createApplication({
       style: "currency",
       currency: data.settings.currency,
     }).format(domain.price);
-    const subject = `${domain.name} expires in ${days} day${days === 1 ? "" : "s"}`;
+    const subject = kind === "ssl"
+      ? `SSL certificate for ${domain.name} expires in ${days} day${days === 1 ? "" : "s"}`
+      : `${domain.name} expires in ${days} day${days === 1 ? "" : "s"}`;
     await transporter.sendMail({
       from: config.from,
       to: config.to,
       subject,
-      text: `${domain.name} expires on ${domain.expiryDate}.\nRenewal cost: ${renewalPrice}.\n`,
+      text: kind === "ssl"
+        ? `The SSL certificate for ${domain.name} expires on ${expiryDate}.\nDomain renewal cost: ${renewalPrice}.\n`
+        : `${domain.name} expires on ${expiryDate}.\nRenewal cost: ${renewalPrice}.\n`,
     });
     return true;
   }
 
-  async function sendTelegram(domain, days) {
+  async function sendTelegram(domain, days, kind = "domain") {
     const config = data.settings.telegram;
     if (!config.enabled || !config.botToken || !config.chatId) return false;
+    const expiryDate = kind === "ssl" ? domain.sslExpiryDate : domain.expiryDate;
     const renewalPrice = new Intl.NumberFormat("en", {
       style: "currency",
       currency: data.settings.currency,
     }).format(domain.price);
     const message = [
-      `⏳ Domain renewal reminder`,
-      `${domain.name} expires in ${days} day${days === 1 ? "" : "s"} (${domain.expiryDate}).`,
-      `Renewal cost: ${renewalPrice}.`,
+      kind === "ssl" ? "🔒 SSL certificate expiry reminder" : "⏳ Domain renewal reminder",
+      kind === "ssl"
+        ? `The SSL certificate for ${domain.name} expires in ${days} day${days === 1 ? "" : "s"} (${expiryDate}).`
+        : `${domain.name} expires in ${days} day${days === 1 ? "" : "s"} (${expiryDate}).`,
+      `${kind === "ssl" ? "Domain renewal cost" : "Renewal cost"}: ${renewalPrice}.`,
     ].join("\n");
     const response = await fetch(`https://api.telegram.org/bot${config.botToken}/sendMessage`, {
       method: "POST",
@@ -514,29 +749,36 @@ function createApplication({
     return true;
   }
 
-  async function notifyDomain(domain, days, channels = ["email", "telegram"]) {
+  async function notifyDomain(domain, days, channels = DEFAULT_CHANNELS, kind = "domain") {
+    const expiryDate = kind === "ssl" ? domain.sslExpiryDate : domain.expiryDate;
     const tasks = channels.map(async (channel) => {
-      const key = `${domain.id}:${domain.expiryDate}:${days}:${channel}`;
+      const key = `${domain.id}:${kind}:${expiryDate}:${days}:${channel}`;
       if (data.history.some((entry) => entry.key === key && entry.status === "sent")) return;
       try {
         const sent =
-          channel === "email" ? await sendEmail(domain, days) : await sendTelegram(domain, days);
+          channel === "email"
+            ? await sendEmail(domain, days, kind)
+            : await sendTelegram(domain, days, kind);
         if (!sent) return;
         recordHistory({
           key,
+          domainId: domain.id,
           domain: domain.name,
           channel,
           days,
+          type: kind,
           status: "sent",
-          message: `Sent ${channel} reminder.`,
+          message: `Sent ${channel} ${kind === "ssl" ? "SSL expiry" : "domain expiry"} reminder.`,
         });
         await saveData();
       } catch (error) {
         recordHistory({
           key,
+          domainId: domain.id,
           domain: domain.name,
           channel,
           days,
+          type: kind,
           status: "failed",
           message: error.message,
         });
@@ -550,15 +792,83 @@ function createApplication({
     const today = new Date();
     for (const domain of data.domains) {
       const days = daysUntilExpiry(domain.expiryDate, today);
-      if (data.settings.reminders.includes(days)) await notifyDomain(domain, days);
+      if (reminderDaysFor(domain).includes(days)) {
+        await notifyDomain(domain, days, notificationChannelsFor(domain));
+      }
     }
   }
 
-  async function readJson(request) {
+  function getCertificateExpiry(domainName, address) {
+    return new Promise((resolve, reject) => {
+      const socket = tls.connect({
+        host: address,
+        port: 443,
+        servername: domainName,
+        rejectUnauthorized: false,
+        timeout: 8000,
+      });
+      let settled = false;
+      const finish = (error, expiryDate) => {
+        if (settled) return;
+        settled = true;
+        socket.destroy();
+        if (error) reject(error);
+        else resolve(expiryDate);
+      };
+      socket.once("secureConnect", () => {
+        const certificate = socket.getPeerCertificate();
+        const expiry = Date.parse(certificate.valid_to || "");
+        if (!Number.isFinite(expiry)) return finish(new Error("The server did not provide a certificate expiry date."));
+        finish(null, new Date(expiry).toISOString().slice(0, 10));
+      });
+      socket.once("timeout", () => finish(new Error("The SSL check timed out.")));
+      socket.once("error", (error) => finish(new Error(`Could not check the SSL certificate: ${error.message}`)));
+    });
+  }
+
+  async function checkSslCertificates(now = new Date()) {
+    for (const domain of data.domains) {
+      if (!domain.sslMonitoringEnabled || sslChecksInFlight.has(domain.id)) continue;
+      const lastChecked = domain.sslLastCheckedAt ? Date.parse(domain.sslLastCheckedAt) : 0;
+      if (lastChecked > now.getTime() - SSL_CHECK_INTERVAL_MS) continue;
+      sslChecksInFlight.add(domain.id);
+      try {
+        const addresses = await dns.lookup(domain.name, { all: true, verbatim: true });
+        if (!addresses.length || addresses.some(({ address }) => !isPublicIpAddress(address))) {
+          throw new Error("SSL checks are restricted to domains resolving only to public IP addresses.");
+        }
+        let expiryDate;
+        let lastError;
+        for (const { address } of addresses) {
+          try {
+            expiryDate = await getCertificateExpiry(domain.name, address);
+            break;
+          } catch (error) {
+            lastError = error;
+          }
+        }
+        if (!expiryDate) throw lastError || new Error("Could not retrieve the SSL certificate.");
+        domain.sslExpiryDate = expiryDate;
+        domain.sslLastError = "";
+        const days = daysUntilExpiry(expiryDate, now);
+        if (reminderDaysFor(domain).includes(days)) {
+          await notifyDomain(domain, days, notificationChannelsFor(domain), "ssl");
+        }
+      } catch (error) {
+        domain.sslLastError = String(error.message || "SSL check failed.").slice(0, 300);
+      } finally {
+        domain.sslLastCheckedAt = new Date().toISOString();
+        sslChecksInFlight.delete(domain.id);
+        await saveData();
+      }
+    }
+  }
+
+  async function readJson(request, maxBytes = 1_000_000) {
     let body = "";
     for await (const chunk of request) {
       body += chunk;
-      if (body.length > 1_000_000) throw new Error("Request body is too large.");
+      if (Buffer.byteLength(body) > maxBytes) throw new Error("Request body is too large.");
     }
     try {
       return JSON.parse(body || "{}");
@@ -567,7 +877,19 @@ function createApplication({
     }
   }
 
-  async function updateSettings(input) {
+  async function readText(request, maxBytes = 2_000_000) {
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of request) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      length += buffer.length;
+      if (length > maxBytes) throw new Error("Request body is too large.");
+      chunks.push(buffer);
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  }
+
+  function normalizeSettings(input, existingSettings = data.settings) {
     if (!Array.isArray(input.reminders)) throw new Error("Choose at least one reminder date.");
     const reminders = [...new Set(input.reminders.map(Number))].sort((a, b) => b - a);
     if (!reminders.length || reminders.some((day) => !DEFAULT_REMINDERS.includes(day))) {
@@ -585,20 +907,20 @@ function createApplication({
       reminders,
       currency,
       email: {
-        ...data.settings.email,
+        ...existingSettings.email,
         enabled: Boolean(email.enabled),
         host: String(email.host || "").trim(),
         port,
         secure: Boolean(email.secure),
         user: String(email.user || "").trim(),
-        password: email.password || data.settings.email.password,
+        password: email.password || existingSettings.email.password,
         from: String(email.from || "").trim(),
         to: String(email.to || "").trim(),
       },
       telegram: {
-        ...data.settings.telegram,
+        ...existingSettings.telegram,
         enabled: Boolean(telegram.enabled),
-        botToken: telegram.botToken || data.settings.telegram.botToken,
+        botToken: telegram.botToken || existingSettings.telegram.botToken,
         chatId: String(telegram.chatId || "").trim(),
       },
     };
@@ -617,9 +939,91 @@ function createApplication({
     if (next.telegram.enabled && (!next.telegram.botToken || !next.telegram.chatId)) {
       throw new Error("Enter the Telegram bot token and chat ID before enabling Telegram.");
     }
-    data.settings = next;
+    return next;
+  }
+
+  async function updateSettings(input) {
+    data.settings = normalizeSettings(input);
     await saveData();
     return safeSettings(data.settings);
+  }
+
+  function normalizeBackup(payload, user) {
+    if (!payload || payload.version !== 1 || !payload.data || typeof payload.data !== "object") {
+      throw new Error("This is not a supported Domain Ledger backup.");
+    }
+    const snapshot = payload.data;
+    if (!Array.isArray(snapshot.groups) || !Array.isArray(snapshot.users) ||
+        !Array.isArray(snapshot.domains) || !Array.isArray(snapshot.history) ||
+        !Array.isArray(snapshot.auditLog) || !snapshot.settings) {
+      throw new Error("Backup is missing required account, domain, settings, or history data.");
+    }
+
+    const groups = snapshot.groups.map((group) => {
+      const id = String(group.id || "");
+      const name = normalizeGroupName(group.name);
+      if (!id || id.length > 128) throw new Error("Backup contains an invalid group ID.");
+      return { ...group, id, name };
+    });
+    const groupIds = new Set(groups.map((group) => group.id));
+    if (groupIds.size !== groups.length) throw new Error("Backup contains duplicate group IDs.");
+
+    const usernames = new Set();
+    const userIds = new Set();
+    const users = snapshot.users.map((storedUser) => {
+      const username = normalizeUsername(storedUser.username);
+      const id = String(storedUser.id || "");
+      const salt = Buffer.from(storedUser.passwordSalt || "", "base64");
+      const hash = Buffer.from(storedUser.passwordHash || "", "base64");
+      if (!id || id.length > 128 || usernames.has(username) || userIds.has(id)) {
+        throw new Error("Backup contains a duplicate or invalid user.");
+      }
+      if (salt.length !== 16 || hash.length !== 64) throw new Error(`Backup credentials for ${username} are invalid.`);
+      usernames.add(username);
+      userIds.add(id);
+      const groupRoles = {};
+      for (const [groupId, role] of Object.entries(storedUser.groupRoles || {})) {
+        if (!groupIds.has(groupId) || !["manager", "member"].includes(role)) {
+          throw new Error(`Backup group access for ${username} is invalid.`);
+        }
+        groupRoles[groupId] = role;
+      }
+      return {
+        ...storedUser,
+        id,
+        username,
+        role: storedUser.role === "admin" ? "admin" : "user",
+        enabled: storedUser.enabled !== false,
+        groupRoles,
+      };
+    });
+    const admins = users.filter((storedUser) => storedUser.role === "admin");
+    if (admins.length !== 1 || admins[0].id !== user.id || !admins[0].enabled) {
+      throw new Error("Backup must contain the currently signed-in main admin account.");
+    }
+
+    const domains = snapshot.domains.map((domain) => {
+      const id = String(domain.id || "");
+      if (!id || id.length > 128) throw new Error("Backup contains an invalid domain ID.");
+      if (Array.isArray(domain.groupIds) && domain.groupIds.some((groupId) => !groupIds.has(groupId))) {
+        throw new Error(`Backup group assignments for ${domain.name || "a domain"} are invalid.`);
+      }
+      return normalizeDomainRecord({ ...domain, id }, groupIds);
+    });
+    if (new Set(domains.map((domain) => domain.id)).size !== domains.length ||
+        new Set(domains.map((domain) => domain.name)).size !== domains.length) {
+      throw new Error("Backup contains duplicate domain IDs or names.");
+    }
+    const defaults = defaultData();
+    const settings = normalizeSettings(snapshot.settings, defaults.settings);
+    return {
+      domains,
+      groups,
+      users,
+      settings,
+      history: snapshot.history.slice(0, 1000),
+      auditLog: snapshot.auditLog.slice(0, MAX_AUDIT_ENTRIES),
+    };
   }
 
   async function handleApi(request, response, pathname, user) {
@@ -628,10 +1032,178 @@ function createApplication({
       return sendJson(response, 200, {
         user: publicUser(user),
         groups: visibleGroups(user),
+        reminderDefaults: data.settings.reminders,
+        currency: data.settings.currency,
         domains: visibleDomains.map((domain) => publicDomain(domain, user)),
         settings: isAdmin(user) ? safeSettings(data.settings) : null,
         history: data.history.filter((entry) => visibleDomains.some((domain) => domain.name === entry.domain)),
       });
+    }
+    if (request.method === "GET" && pathname === "/api/audit") {
+      const visibleDomainIds = new Set(data.domains.filter((domain) => canViewDomain(user, domain)).map((domain) => domain.id));
+      const entries = data.auditLog.filter((entry) =>
+        isAdmin(user) ||
+        (entry.domainId && visibleDomainIds.has(entry.domainId)) ||
+        (!entry.domainId && entry.domain && data.domains.some((domain) =>
+          domain.name === entry.domain && canViewDomain(user, domain),
+        )),
+      );
+      return sendJson(response, 200, entries.slice(0, 250));
+    }
+    if (request.method === "GET" && pathname === "/api/domains/export.csv") {
+      const columns = [
+        "name", "expiryDate", "price", "notes", "registrar", "renewalUrl", "autoRenew",
+        "responsible", "groupIds", "reminderDays", "notificationChannels", "sslMonitoringEnabled",
+      ];
+      const visibleDomains = data.domains.filter((domain) => canViewDomain(user, domain));
+      const rows = visibleDomains.map((domain) => {
+        const exported = publicDomain(domain, user);
+        const values = {
+          ...exported,
+          autoRenew: domain.autoRenew == null ? "" : String(domain.autoRenew),
+          groupIds: (isAdmin(user)
+            ? exported.groupIds
+            : exported.groupIds.filter((groupId) => manageableGroupIds(user).has(groupId))).join("|"),
+          reminderDays: domain.reminderDays?.join("|") || "",
+          notificationChannels: domain.notificationChannels?.join("|") || "",
+          sslMonitoringEnabled: String(domain.sslMonitoringEnabled),
+        };
+        return columns.map((column) => encodeCsvField(values[column])).join(",");
+      });
+      response.writeHead(200, {
+        "content-type": "text/csv; charset=utf-8",
+        "content-disposition": 'attachment; filename="domain-ledger-domains.csv"',
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      });
+      response.end([columns.join(","), ...rows].join("\r\n"));
+      return;
+    }
+    if (request.method === "POST" && pathname === "/api/domains/import.csv") {
+      if (!isAdmin(user) && manageableGroupIds(user).size === 0) {
+        return sendJson(response, 403, { error: "You do not have permission to import domains." });
+      }
+      const records = parseCsv(await readText(request));
+      const requiredColumns = ["name", "expiryDate", "price"];
+      const columns = Object.keys(records[0] || {});
+      if (requiredColumns.some((column) => !columns.includes(column))) {
+        return sendJson(response, 400, { error: "CSV must include name, expiryDate, and price columns." });
+      }
+      const imported = [];
+      const errors = [];
+      let duplicates = 0;
+      for (let index = 0; index < records.length; index += 1) {
+        const row = records[index];
+        try {
+          const name = normalizeDomain(row.name);
+          if (data.domains.some((domain) => domain.name === name)) {
+            duplicates += 1;
+            continue;
+          }
+          const autoRenew = row.autoRenew === "" || row.autoRenew === undefined
+            ? null
+            : ["true", "yes", "on"].includes(row.autoRenew.toLowerCase())
+              ? true
+              : ["false", "no", "off"].includes(row.autoRenew.toLowerCase())
+                ? false
+                : (() => { throw new Error("autoRenew must be true, false, or blank."); })();
+          const reminderDays = row.reminderDays
+            ? row.reminderDays.split("|").map(Number)
+            : null;
+          const notificationChannels = row.notificationChannels
+            ? row.notificationChannels.split("|")
+            : null;
+          const sslMonitoringEnabled = row.sslMonitoringEnabled === "" || row.sslMonitoringEnabled === undefined
+            ? false
+            : ["true", "yes", "on"].includes(row.sslMonitoringEnabled.toLowerCase());
+          if (row.sslMonitoringEnabled && !["true", "false", "yes", "no", "on", "off"].includes(row.sslMonitoringEnabled.toLowerCase())) {
+            throw new Error("sslMonitoringEnabled must be true or false.");
+          }
+          const input = {
+            ...row,
+            name,
+            autoRenew,
+            reminderDays,
+            notificationChannels,
+            sslMonitoringEnabled,
+          };
+          const groupIds = row.groupIds
+            ? row.groupIds.split("|").filter(Boolean)
+            : isAdmin(user) ? [] : [...manageableGroupIds(user)];
+          const fields = normalizeDomainFields(input);
+          const domain = {
+            ...fields,
+            id: randomUUID(),
+            groupIds: validateDomainGroups(groupIds, user),
+            createdAt: new Date().toISOString(),
+            sslExpiryDate: null,
+            sslLastCheckedAt: null,
+            sslLastError: "",
+            renewalHistory: [],
+          };
+          data.domains.push(domain);
+          imported.push(domain.name);
+          recordAudit(user, "imported domain", domain);
+        } catch (error) {
+          errors.push({ row: index + 2, name: String(row.name || "").slice(0, 253), error: error.message });
+        }
+      }
+      if (imported.length) await saveData();
+      return sendJson(response, 200, { imported: imported.length, duplicates, errors });
+    }
+    if (request.method === "GET" && pathname === "/api/backup") {
+      if (!isAdmin(user)) return sendJson(response, 403, { error: "Only the main admin can create a full backup." });
+      response.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "content-disposition": 'attachment; filename="domain-ledger-backup.json"',
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      });
+      response.end(JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), data }, null, 2));
+      return;
+    }
+    if (request.method === "POST" && pathname === "/api/backup/restore") {
+      if (!isAdmin(user)) return sendJson(response, 403, { error: "Only the main admin can restore a full backup." });
+      const normalized = normalizeBackup(await readJson(request, 10_000_000), user);
+      data = normalized;
+      sessions.clear();
+      const token = randomBytes(32).toString("base64url");
+      sessions.set(token, { userId: user.id, expiresAt: Date.now() + SESSION_TTL_MS });
+      setSessionCookie(response, request, token, Math.floor(SESSION_TTL_MS / 1000));
+      recordAudit(data.users.find((item) => item.id === user.id), "restored full backup");
+      await saveData();
+      return sendJson(response, 200, { ok: true });
+    }
+    if (request.method === "PATCH" && pathname === "/api/domains/bulk") {
+      const input = await readJson(request);
+      if (!Array.isArray(input.ids) || !input.ids.length || input.ids.length > 100) {
+        return sendJson(response, 400, { error: "Select between 1 and 100 domains." });
+      }
+      const uniqueIds = [...new Set(input.ids)];
+      const selectedDomains = uniqueIds.map((id) => data.domains.find((domain) => domain.id === id));
+      if (selectedDomains.some((domain) => !domain)) return sendJson(response, 404, { error: "A selected domain was not found." });
+      if (selectedDomains.some((domain) => !canManageDomain(user, domain))) {
+        return sendJson(response, 403, { error: "You can update only domains assigned to groups you manage." });
+      }
+      const changes = {};
+      if (Object.hasOwn(input, "autoRenew")) {
+        if (input.autoRenew !== null && typeof input.autoRenew !== "boolean") {
+          return sendJson(response, 400, { error: "Choose on, off, or unknown for auto-renew." });
+        }
+        changes.autoRenew = input.autoRenew;
+      }
+      if (Object.hasOwn(input, "registrar")) {
+        const registrar = String(input.registrar).trim();
+        if (registrar.length > 120) return sendJson(response, 400, { error: "Registrar must be 120 characters or fewer." });
+        changes.registrar = registrar;
+      }
+      if (!Object.keys(changes).length) return sendJson(response, 400, { error: "Choose a field to update." });
+      selectedDomains.forEach((domain) => {
+        Object.assign(domain, changes);
+        recordAudit(user, "bulk updated domain", domain, Object.keys(changes));
+      });
+      await saveData();
+      return sendJson(response, 200, { updated: selectedDomains.length });
     }
     if (request.method === "GET" && pathname === "/api/users") {
       if (!isAdmin(user)) return sendJson(response, 403, { error: "Only the main admin can manage users." });
@@ -655,6 +1227,7 @@ function createApplication({
         ...credentials,
       };
       data.users.push(newUser);
+      recordAudit(user, "created user", null, [newUser.username]);
       await saveData();
       return sendJson(response, 201, publicUser(newUser));
     }
@@ -671,6 +1244,7 @@ function createApplication({
       target.groupRoles = validateGroupRoles(input.groupRoles);
       target.enabled = input.enabled;
       if (input.password) Object.assign(target, await createPasswordRecord(input.password));
+      recordAudit(user, "updated user access", null, [target.username]);
       if (!target.enabled) {
         for (const [token, session] of sessions) {
           if (session.userId === target.id) sessions.delete(token);
@@ -687,6 +1261,7 @@ function createApplication({
         return sendJson(response, 403, { error: "You cannot remove the main admin account." });
       }
       const [removed] = data.users.splice(index, 1);
+      recordAudit(user, "removed user", null, [removed.username]);
       for (const [token, session] of sessions) {
         if (session.userId === removed.id) sessions.delete(token);
       }
@@ -702,6 +1277,7 @@ function createApplication({
       }
       const group = { id: randomUUID(), name, createdAt: new Date().toISOString() };
       data.groups.push(group);
+      recordAudit(user, "created group", null, [group.name]);
       await saveData();
       return sendJson(response, 201, group);
     }
@@ -715,6 +1291,7 @@ function createApplication({
         return sendJson(response, 409, { error: "That group name already exists." });
       }
       group.name = name;
+      recordAudit(user, "renamed group", null, [name]);
       await saveData();
       return sendJson(response, 200, group);
     }
@@ -723,6 +1300,7 @@ function createApplication({
       const index = data.groups.findIndex((item) => item.id === groupMatch[1]);
       if (index < 0) return sendJson(response, 404, { error: "Group not found." });
       const [removed] = data.groups.splice(index, 1);
+      recordAudit(user, "removed group", null, [removed.name]);
       data.domains.forEach((domain) => {
         domain.groupIds = domain.groupIds.filter((id) => id !== removed.id);
       });
@@ -745,6 +1323,7 @@ function createApplication({
       }
       const credentials = await createPasswordRecord(input.newPassword);
       Object.assign(user, credentials);
+      recordAudit(user, "changed account password");
       for (const [token, session] of sessions) {
         if (session.userId === user.id) sessions.delete(token);
       }
@@ -760,21 +1339,57 @@ function createApplication({
       }
       const input = await readJson(request);
       const groupIds = validateDomainGroups(input.groupIds || [], user);
+      const fields = normalizeDomainFields(input);
       const domain = {
+        ...fields,
         id: randomUUID(),
-        name: normalizeDomain(input.name),
-        expiryDate: parseExpiry(input.expiryDate),
-        price: validatePrice(input.price),
-        notes: String(input.notes || "").trim().slice(0, 500),
         groupIds,
         createdAt: new Date().toISOString(),
+        sslExpiryDate: null,
+        sslLastCheckedAt: null,
+        sslLastError: "",
+        renewalHistory: [],
       };
       if (data.domains.some((item) => item.name === domain.name)) {
         return sendJson(response, 409, { error: "That domain is already on your list." });
       }
       data.domains.push(domain);
+      recordAudit(user, "added domain", domain);
       await saveData();
+      if (domain.sslMonitoringEnabled) {
+        checkSslCertificates().catch((error) => console.error("SSL check failed:", error));
+      }
       return sendJson(response, 201, publicDomain(domain, user));
+    }
+    const renewalMatch = pathname.match(/^\/api\/domains\/([a-f0-9-]+)\/renewals$/i);
+    if (renewalMatch && request.method === "POST") {
+      const domain = data.domains.find((item) => item.id === renewalMatch[1]);
+      if (!domain || !canViewDomain(user, domain)) return sendJson(response, 404, { error: "Domain not found." });
+      if (!canManageDomain(user, domain)) {
+        return sendJson(response, 403, { error: "You can manage only domains assigned to groups you manage." });
+      }
+      const input = await readJson(request);
+      const newExpiryDate = parseExpiry(input.newExpiryDate);
+      const renewedOn = parseExpiry(input.renewedOn || new Date().toISOString().slice(0, 10));
+      const cost = validatePrice(input.cost);
+      const note = String(input.note || "").trim().slice(0, 500);
+      const renewal = {
+        id: randomUUID(),
+        renewedOn,
+        previousExpiryDate: domain.expiryDate,
+        newExpiryDate,
+        cost,
+        note,
+        recordedBy: user.username,
+        createdAt: new Date().toISOString(),
+      };
+      domain.renewalHistory.unshift(renewal);
+      domain.renewalHistory = domain.renewalHistory.slice(0, 100);
+      domain.expiryDate = newExpiryDate;
+      domain.price = cost;
+      recordAudit(user, "recorded renewal", domain, [newExpiryDate]);
+      await saveData();
+      return sendJson(response, 201, renewal);
     }
     const domainMatch = pathname.match(/^\/api\/domains\/([a-f0-9-]+)$/i);
     if (domainMatch && request.method === "PUT") {
@@ -785,19 +1400,24 @@ function createApplication({
       if (!canManageDomain(user, domain)) {
         return sendJson(response, 403, { error: "You can manage only domains assigned to your groups." });
       }
-      const name = normalizeDomain(input.name);
-      if (data.domains.some((item) => item.id !== domain.id && item.name === name)) {
+      const fields = normalizeDomainFields(input, domain);
+      if (data.domains.some((item) => item.id !== domain.id && item.name === fields.name)) {
         return sendJson(response, 409, { error: "That domain is already on your list." });
       }
       const groupIds = validateDomainGroups(input.groupIds || [], user, domain);
-      Object.assign(domain, {
-        name,
-        expiryDate: parseExpiry(input.expiryDate),
-        price: validatePrice(input.price),
-        notes: String(input.notes || "").trim().slice(0, 500),
-        groupIds,
-      });
+      const changedFields = Object.keys(fields).filter((key) => JSON.stringify(domain[key]) !== JSON.stringify(fields[key]));
+      changedFields.push(...(JSON.stringify(domain.groupIds) === JSON.stringify(groupIds) ? [] : ["groupIds"]));
+      const shouldCheckSsl = !domain.sslMonitoringEnabled && fields.sslMonitoringEnabled;
+      Object.assign(domain, fields, { groupIds });
+      if (shouldCheckSsl) {
+        domain.sslLastCheckedAt = null;
+        domain.sslLastError = "";
+      }
+      if (changedFields.length) recordAudit(user, "updated domain", domain, changedFields);
       await saveData();
+      if (shouldCheckSsl) {
+        checkSslCertificates().catch((error) => console.error("SSL check failed:", error));
+      }
       return sendJson(response, 200, publicDomain(domain, user));
     }
     if (domainMatch && request.method === "DELETE") {
@@ -807,6 +1427,7 @@ function createApplication({
       if (!canManageDomain(user, data.domains[index])) {
         return sendJson(response, 403, { error: "You can manage only domains assigned to your groups." });
       }
+      recordAudit(user, "removed domain", data.domains[index]);
       data.domains.splice(index, 1);
       await saveData();
       return sendJson(response, 200, { ok: true });
@@ -814,6 +1435,8 @@ function createApplication({
     if (request.method === "PUT" && pathname === "/api/settings") {
       if (!isAdmin(user)) return sendJson(response, 403, { error: "Only the main admin can manage notification settings." });
       const settings = await updateSettings(await readJson(request));
+      recordAudit(user, "updated notification settings");
+      await saveData();
       return sendJson(response, 200, settings);
     }
     if (request.method === "POST" && pathname === "/api/test-notification") {
@@ -901,8 +1524,10 @@ function createApplication({
       bootstrapPasswordHash = await scryptAsync(authPassword, bootstrapPasswordSalt, 64);
       await loadData();
       await checkNotifications();
+      checkSslCertificates().catch((error) => console.error("SSL check failed:", error));
       const timer = setInterval(() => {
         checkNotifications().catch((error) => console.error("Notification check failed:", error));
+        checkSslCertificates().catch((error) => console.error("SSL check failed:", error));
       }, checkIntervalMs);
       timer.unref();
       return server;
@@ -936,4 +1561,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { createApplication, daysUntilExpiry, normalizeDomain, parseExpiry };
+module.exports = { createApplication, daysUntilExpiry, isPublicIpAddress, normalizeDomain, parseExpiry };

@@ -3,7 +3,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { createApplication, daysUntilExpiry, normalizeDomain, parseExpiry } = require("../server");
+const { createApplication, daysUntilExpiry, isPublicIpAddress, normalizeDomain, parseExpiry } = require("../server");
 
 test("normalizes valid domains and rejects malformed names", () => {
   assert.equal(normalizeDomain("  ExAmPle.COM. "), "example.com");
@@ -23,9 +23,126 @@ test("counts remaining days by UTC calendar date", () => {
   assert.equal(daysUntilExpiry("2026-12-06", new Date("2026-12-07T12:00:00Z")), -1);
 });
 
+test("allows only public IP ranges for SSL certificate checks", () => {
+  for (const address of ["8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"]) {
+    assert.equal(isPublicIpAddress(address), true, address);
+  }
+  for (const address of [
+    "127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254",
+    "100.64.0.1", "192.88.99.1", "224.0.0.1", "::1", "fc00::1", "fe80::1",
+    "::ffff:127.0.0.1", "2001:db8::1", "2001:20::1", "2002:7f00::1", "3fff::1",
+  ]) {
+    assert.equal(isPublicIpAddress(address), false, address);
+  }
+});
+
 test("requires a configured, sufficiently long admin password", () => {
   assert.throws(() => createApplication({ dataDir: "/tmp/unused-domain-ledger-test" }), /APP_PASSWORD/);
   assert.throws(() => createApplication({ authPassword: "short" }), /APP_PASSWORD/);
+});
+
+test("supports domain metadata, reminders, CSV, renewals, audit, and full backups", async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "domain-ledger-features-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const app = createApplication({
+    dataDir,
+    checkIntervalMs: 60_000,
+    authUsername: "test-admin",
+    authPassword: "test-passphrase-long-enough",
+  });
+  await app.start();
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve, reject) => app.server.close((error) => error ? reject(error) : resolve())));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const loginResponse = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: baseUrl },
+    body: JSON.stringify({ username: "test-admin", password: "test-passphrase-long-enough" }),
+  });
+  assert.equal(loginResponse.status, 200);
+  let cookie = loginResponse.headers.get("set-cookie").split(";")[0];
+  const headers = () => ({ cookie, origin: baseUrl });
+  async function call(pathname, method = "GET", body) {
+    const response = await fetch(`${baseUrl}${pathname}`, {
+      method,
+      headers: { ...headers(), ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const result = response.headers.get("content-type")?.includes("application/json")
+      ? await response.json()
+      : await response.text();
+    return { response, body: result };
+  }
+
+  const created = await call("/api/domains", "POST", {
+    name: "feature.example",
+    expiryDate: "2027-05-01",
+    price: 18.99,
+    registrar: "Example Registrar",
+    renewalUrl: "https://registrar.example/renew",
+    autoRenew: false,
+    responsible: "Ops",
+    reminderDays: [15, 3, 0],
+    notificationChannels: ["email"],
+    sslMonitoringEnabled: false,
+  });
+  assert.equal(created.response.status, 201);
+  assert.deepEqual(created.body.effectiveReminderDays, [15, 3, 0]);
+  assert.deepEqual(created.body.effectiveNotificationChannels, ["email"]);
+  const domainId = created.body.id;
+
+  const renewal = await call(`/api/domains/${domainId}/renewals`, "POST", {
+    renewedOn: "2026-06-01", newExpiryDate: "2028-05-01", cost: 21.5, note: "Annual renewal",
+  });
+  assert.equal(renewal.response.status, 201);
+  assert.equal(renewal.body.previousExpiryDate, "2027-05-01");
+  let state = await call("/api/state");
+  assert.equal(state.body.domains[0].expiryDate, "2028-05-01");
+  assert.equal(state.body.domains[0].renewalHistory.length, 1);
+
+  const bulk = await call("/api/domains/bulk", "PATCH", {
+    ids: [domainId], autoRenew: true, registrar: "Updated Registrar",
+  });
+  assert.equal(bulk.response.status, 200);
+  assert.equal(bulk.body.updated, 1);
+  state = await call("/api/state");
+  assert.equal(state.body.domains[0].autoRenew, true);
+  assert.equal(state.body.domains[0].registrar, "Updated Registrar");
+
+  const exported = await fetch(`${baseUrl}/api/domains/export.csv`, { headers: headers() });
+  assert.equal(exported.status, 200);
+  assert.match(exported.headers.get("content-type"), /text\/csv/);
+  assert.match(await exported.text(), /feature\.example/);
+
+  const imported = await fetch(`${baseUrl}/api/domains/import.csv`, {
+    method: "POST",
+    headers: { ...headers(), "content-type": "text/csv" },
+    body: "name,expiryDate,price\ncsv.example,2028-01-01,7.25\nfeature.example,2028-01-01,4\ninvalid.example,not-a-date,1",
+  });
+  assert.equal(imported.status, 200);
+  assert.deepEqual(await imported.json(), {
+    imported: 1,
+    duplicates: 1,
+    errors: [{ row: 4, name: "invalid.example", error: "Enter an expiry date." }],
+  });
+
+  const audit = await call("/api/audit");
+  assert.ok(audit.body.some((entry) => entry.action === "recorded renewal" && entry.domain === "feature.example"));
+  assert.ok(audit.body.some((entry) => entry.action === "bulk updated domain"));
+
+  const backup = await fetch(`${baseUrl}/api/backup`, { headers: headers() });
+  assert.equal(backup.status, 200);
+  const backupPayload = await backup.json();
+  assert.equal(backupPayload.data.domains.length, 2);
+  assert.ok(backupPayload.data.users[0].passwordHash);
+  const deleted = await call(`/api/domains/${domainId}`, "DELETE");
+  assert.equal(deleted.response.status, 200);
+  const restored = await call("/api/backup/restore", "POST", backupPayload);
+  assert.equal(restored.response.status, 200);
+  cookie = restored.response.headers.get("set-cookie").split(";")[0];
+  state = await call("/api/state");
+  assert.deepEqual(state.body.domains.map((domain) => domain.name).sort(), ["csv.example", "feature.example"]);
+  assert.equal(state.body.domains.find((domain) => domain.name === "feature.example").renewalHistory.length, 1);
 });
 
 test("domain API persists edits and does not expose notification credentials", async (t) => {
@@ -171,6 +288,8 @@ test("migrates existing domains and enforces group-scoped user roles", async (t)
   let result = await call(adminCookie, "/api/state");
   assert.equal(result.body.domains[0].name, "legacy.example");
   assert.deepEqual(result.body.domains[0].groupIds, []);
+  assert.equal(result.body.domains[0].sslMonitoringEnabled, false);
+  assert.deepEqual(result.body.domains[0].effectiveReminderDays, [30, 15, 10, 5, 3, 1, 0]);
 
   let created = await call(adminCookie, "/api/groups", "POST", { name: "Operations" });
   assert.equal(created.response.status, 201);
@@ -225,6 +344,10 @@ test("migrates existing domains and enforces group-scoped user roles", async (t)
   const memberCookie = await login("group-member", "member-passphrase-long");
   result = await call(memberCookie, "/api/state");
   assert.deepEqual(result.body.domains.map((domain) => domain.name), ["shared.example"]);
+  const memberAudit = await call(memberCookie, "/api/audit");
+  assert.equal(memberAudit.response.status, 200);
+  assert.equal(memberAudit.body.some((entry) => entry.domain === "confidential.example"), false);
+  assert.equal(memberAudit.body.some((entry) => entry.domain === "shared.example"), true);
   const memberEdit = await call(memberCookie, `/api/domains/${sharedDomainId}`, "PUT", {
     name: "shared.example", expiryDate: "2028-05-01", price: 22, groupIds: [operationsId],
   });

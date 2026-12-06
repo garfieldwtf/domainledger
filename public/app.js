@@ -1,5 +1,10 @@
 const REMINDER_DAYS = [30, 15, 10, 5, 3, 1, 0];
-const state = { domains: [], settings: null, history: [], groups: [], users: [], user: null, currency: "USD", query: "" };
+const state = {
+  domains: [], settings: null, history: [], groups: [], users: [], user: null, currency: "USD",
+  query: "", sortBy: "expiryDate", sortDirection: 1, selectedIds: new Set(),
+  groupFilter: "", expiryFilter: "all", autoRenewFilter: "all", sslFilter: "all",
+  reminderDefaults: [...REMINDER_DAYS],
+};
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const dateFormatter = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
@@ -35,8 +40,28 @@ function relativeTime(days) {
 }
 
 function render() {
-  const sortedDomains = [...state.domains].sort((first, second) => first.expiryDate.localeCompare(second.expiryDate));
-  const filtered = sortedDomains.filter((domain) => domain.name.includes(state.query.toLowerCase()));
+  const filtered = state.domains.filter((domain) => {
+    if (!domain.name.includes(state.query.toLowerCase())) return false;
+    if (state.groupFilter && !domain.groupIds.includes(state.groupFilter)) return false;
+    const days = daysUntil(domain.expiryDate);
+    if (state.expiryFilter === "soon" && !(days >= 0 && days <= 30)) return false;
+    if (state.expiryFilter === "overdue" && days >= 0) return false;
+    if (state.autoRenewFilter === "on" && domain.autoRenew !== true) return false;
+    if (state.autoRenewFilter === "off" && domain.autoRenew !== false) return false;
+    if (state.autoRenewFilter === "unknown" && domain.autoRenew !== null) return false;
+    if (state.sslFilter === "enabled" && !domain.sslMonitoringEnabled) return false;
+    if (state.sslFilter === "disabled" && domain.sslMonitoringEnabled) return false;
+    if (state.sslFilter === "soon" && (!domain.sslMonitoringEnabled || !domain.sslExpiryDate ||
+        daysUntil(domain.sslExpiryDate) < 0 || daysUntil(domain.sslExpiryDate) > 30)) return false;
+    return true;
+  }).sort((first, second) => {
+    const a = first[state.sortBy];
+    const b = second[state.sortBy];
+    const comparison = state.sortBy === "price"
+      ? Number(a) - Number(b)
+      : String(a || "\uffff").localeCompare(String(b || "\uffff"), undefined, { sensitivity: "base" });
+    return comparison * state.sortDirection;
+  });
   const expiring = state.domains.filter((domain) => {
     const days = daysUntil(domain.expiryDate);
     return days >= 0 && days <= 30;
@@ -50,6 +75,32 @@ function render() {
   $("#section-count").textContent = state.domains.length;
   $("#table-summary").textContent = `Showing ${filtered.length} of ${state.domains.length} domain${state.domains.length === 1 ? "" : "s"}`;
   const canManageDomains = Boolean(state.user?.canManageDomains);
+  const visibleManageable = filtered.filter((domain) => domain.canManage);
+  const selectedVisible = visibleManageable.filter((domain) => state.selectedIds.has(domain.id));
+  $("#select-all-domains").closest("th").classList.toggle("hidden", !canManageDomains);
+  $("#select-all-domains").checked = visibleManageable.length > 0 && selectedVisible.length === visibleManageable.length;
+  $("#select-all-domains").indeterminate = selectedVisible.length > 0 && selectedVisible.length < visibleManageable.length;
+  state.selectedIds = new Set([...state.selectedIds].filter((id) =>
+    state.domains.some((domain) => domain.id === id && domain.canManage),
+  ));
+  $("#bulk-toolbar").classList.toggle("hidden", state.selectedIds.size === 0);
+  $("#selected-domain-count").textContent = String(state.selectedIds.size);
+  $("#bulk-auto-renew").value = "unchanged";
+  $("#bulk-registrar").value = "";
+  const groupFilter = $("#group-filter");
+  const currentGroupFilter = state.groupFilter;
+  groupFilter.innerHTML = '<option value="">All groups</option>' + state.groups.map((group) =>
+    `<option value="${escapeHtml(group.id)}">${escapeHtml(group.name)}</option>`,
+  ).join("");
+  groupFilter.value = state.groups.some((group) => group.id === currentGroupFilter) ? currentGroupFilter : "";
+  state.groupFilter = groupFilter.value;
+  $("#expiry-filter").value = state.expiryFilter;
+  $("#auto-renew-filter").value = state.autoRenewFilter;
+  $("#ssl-filter").value = state.sslFilter;
+  $("#sort-by").value = state.sortBy;
+  $("#sort-direction").textContent = state.sortDirection === 1 ? "↑" : "↓";
+  $("#import-domains-button").classList.toggle("hidden", !canManageDomains);
+  $("#backup-button").classList.toggle("hidden", !state.user?.canManageUsers);
   $("#add-domain-button").classList.toggle("hidden", !canManageDomains);
   $("#empty-add-button").classList.toggle("hidden", !canManageDomains);
   $("#empty-state h3").textContent = canManageDomains ? "Your domain list starts here" : "No domains assigned yet";
@@ -75,16 +126,34 @@ function render() {
   $("#domain-list").innerHTML = filtered.map((domain) => {
     const days = daysUntil(domain.expiryDate);
     const tone = days < 0 || days <= 3 ? "urgent" : days <= 15 ? "soon" : "safe";
-    const details = [domain.notes, domain.groupNames?.length ? `Groups: ${domain.groupNames.join(", ")}` : ""].filter(Boolean);
+    const details = [
+      domain.notes,
+      domain.groupNames?.length ? `Groups: ${domain.groupNames.join(", ")}` : "",
+      domain.responsible ? `Contact: ${domain.responsible}` : "",
+    ].filter(Boolean);
     const note = details.length ? `<small>${escapeHtml(details.join(" · "))}</small>` : "";
-    const actions = domain.canManage
-      ? `<div class="row-actions"><button class="row-action" type="button" data-edit="${domain.id}">Edit</button><button class="row-action delete" type="button" data-delete="${domain.id}" aria-label="Remove ${escapeHtml(domain.name)}">Remove</button></div>`
-      : "";
+    const registrar = domain.renewalUrl
+      ? `<a href="${escapeHtml(domain.renewalUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(domain.registrar || "Renew")}</a>`
+      : escapeHtml(domain.registrar || "—");
+    const autoRenew = domain.autoRenew === true ? ["On", "on"] : domain.autoRenew === false ? ["Off", "off"] : ["Unknown", "unknown"];
+    const sslDays = domain.sslExpiryDate ? daysUntil(domain.sslExpiryDate) : null;
+    const sslLabel = !domain.sslMonitoringEnabled
+      ? "Off"
+      : domain.sslExpiryDate
+        ? `${dateFormatter.format(new Date(`${domain.sslExpiryDate}T00:00:00Z`))} · ${relativeTime(sslDays)}`
+        : domain.sslLastError ? "Check failed" : "Checking";
+    const sslTone = domain.sslLastError ? "error" : sslDays !== null && sslDays < 0 ? "urgent" : sslDays !== null && sslDays <= 30 ? "soon" : "";
+    const sslStatus = `<span class="ssl-status ${sslTone}">${escapeHtml(sslLabel)}${domain.sslLastError ? `<small>${escapeHtml(domain.sslLastError)}</small>` : domain.sslLastCheckedAt ? `<small>Checked ${escapeHtml(dateFormatter.format(new Date(domain.sslLastCheckedAt)))}</small>` : ""}</span>`;
+    const actions = `<div class="row-actions">${domain.canManage ? `<button class="row-action" type="button" data-edit="${escapeHtml(domain.id)}">Edit</button><button class="row-action" type="button" data-renew="${escapeHtml(domain.id)}">Renew</button><button class="row-action delete" type="button" data-delete="${escapeHtml(domain.id)}" aria-label="Remove ${escapeHtml(domain.name)}">Remove</button>` : ""}<button class="row-action" type="button" data-history="${escapeHtml(domain.id)}">History</button></div>`;
     return `<tr>
+      <td class="select-column">${domain.canManage ? `<input class="domain-select" type="checkbox" data-select-domain="${escapeHtml(domain.id)}" aria-label="Select ${escapeHtml(domain.name)}" ${state.selectedIds.has(domain.id) ? "checked" : ""}>` : ""}</td>
       <td><div class="domain-cell"><span class="domain-favicon">${escapeHtml(domain.name[0].toUpperCase())}</span><span class="domain-name"><strong>${escapeHtml(domain.name)}</strong>${note}</span></div></td>
+      <td>${registrar}</td>
       <td><span class="expiry-date">${dateFormatter.format(new Date(`${domain.expiryDate}T00:00:00Z`))}</span></td>
       <td><span class="time-badge ${tone}">${days < 0 ? "!" : "◷"} ${escapeHtml(relativeTime(days))}</span></td>
       <td><span class="renewal-price">${currencyFormatter().format(domain.price)}</span></td>
+      <td><span class="auto-renew-status ${autoRenew[1]}">${autoRenew[0]}</span></td>
+      <td>${sslStatus}</td>
       <td>${actions}</td>
     </tr>`;
   }).join("");
@@ -122,6 +191,61 @@ async function api(url, options = {}) {
   if (response.status === 401 && !url.startsWith("/api/auth/")) showLogin();
   if (!response.ok) throw new Error(body.error || `Request failed (${response.status}).`);
   return body;
+}
+
+async function downloadFile(url, fallbackName) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(body.error || `Download failed (${response.status}).`);
+  }
+  const blob = await response.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = fallbackName;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
+function csvField(value) {
+  const text = value == null ? "" : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+function createDomainsCsv(domains) {
+  const columns = [
+    "name", "expiryDate", "price", "notes", "registrar", "renewalUrl", "autoRenew",
+    "responsible", "groupIds", "reminderDays", "notificationChannels", "sslMonitoringEnabled",
+  ];
+  const rows = domains.map((domain) => columns.map((column) => {
+    if (column === "autoRenew") return csvField(domain.autoRenew == null ? "" : String(domain.autoRenew));
+    if (column === "groupIds") {
+      const allowedGroupIds = domain.groupIds.filter((groupId) =>
+        state.user?.role === "admin" || state.groups.some((group) => group.id === groupId && group.role === "manager"),
+      );
+      return csvField(allowedGroupIds.join("|"));
+    }
+    if (column === "reminderDays") return csvField(domain.reminderDays?.join("|") || "");
+    if (column === "notificationChannels") return csvField(domain.notificationChannels?.join("|") || "");
+    if (column === "sslMonitoringEnabled") return csvField(String(domain.sslMonitoringEnabled));
+    return csvField(domain[column]);
+  }).join(","));
+  return [columns.join(","), ...rows].join("\r\n");
+}
+
+function downloadText(text, filename, contentType) {
+  const blob = new Blob([text], { type: contentType });
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
 function showToast(message) {
@@ -162,6 +286,26 @@ function openDomainDialog(domain = null) {
   form.elements.expiryDate.value = domain?.expiryDate || "";
   form.elements.price.value = domain?.price ?? "";
   form.elements.notes.value = domain?.notes || "";
+  form.elements.registrar.value = domain?.registrar || "";
+  form.elements.renewalUrl.value = domain?.renewalUrl || "";
+  form.elements.responsible.value = domain?.responsible || "";
+  form.elements.autoRenew.value = domain?.autoRenew == null ? "" : String(domain.autoRenew);
+  form.elements.sslMonitoringEnabled.checked = Boolean(domain?.sslMonitoringEnabled);
+  form.elements.useGlobalReminders.checked = !domain || (domain.reminderDays == null && domain.notificationChannels == null);
+  const reminderDays = domain?.effectiveReminderDays || domain?.reminderDays || state.reminderDefaults;
+  const notificationChannels = domain?.effectiveNotificationChannels || domain?.notificationChannels || ["email", "telegram"];
+  $("#domain-reminder-days").innerHTML = REMINDER_DAYS.map((days) => `
+    <label class="reminder-option"><input name="domainReminderDays" type="checkbox" value="${days}" ${reminderDays.includes(days) ? "checked" : ""}><span>${days === 0 ? "Expiry day" : `${days} days`}</span></label>
+  `).join("");
+  $("#domain-reminder-channels").innerHTML = ["email", "telegram"].map((channel) => `
+    <label class="reminder-option"><input name="domainNotificationChannels" type="checkbox" value="${channel}" ${notificationChannels.includes(channel) ? "checked" : ""}><span>${channel === "email" ? "Email" : "Telegram"}</span></label>
+  `).join("");
+  $("#domain-reminder-overrides").classList.toggle("hidden", form.elements.useGlobalReminders.checked);
+  $("#ssl-domain-status").textContent = domain?.sslLastError
+    ? `Last check failed: ${domain.sslLastError}`
+    : domain?.sslExpiryDate
+      ? `Certificate expiry: ${domain.sslExpiryDate}${domain.sslLastCheckedAt ? ` · checked ${dateFormatter.format(new Date(domain.sslLastCheckedAt))}` : ""}`
+      : domain?.sslMonitoringEnabled ? "Monitoring is enabled. The first check is pending." : "Monitoring is off for this domain. Checks only use public HTTPS addresses.";
   populateDomainGroups(domain);
   $("#domain-dialog-title").textContent = domain ? "Update domain" : "Add a domain";
   $("#domain-save-button").textContent = domain ? "Save changes" : "Save domain";
@@ -242,10 +386,11 @@ async function loadState() {
   const result = await api("/api/state");
   state.user = result.user;
   state.groups = result.groups;
+  state.reminderDefaults = result.reminderDefaults || [...REMINDER_DAYS];
   state.domains = result.domains;
   state.settings = result.settings;
   state.history = result.history;
-  state.currency = result.settings?.currency || "USD";
+  state.currency = result.currency || result.settings?.currency || "USD";
   render();
 }
 
@@ -332,6 +477,52 @@ async function openGroups() {
   $("#groups-dialog").showModal();
 }
 
+function openRenewalDialog(domain) {
+  const form = $("#renewal-form");
+  form.reset();
+  setFormError("#renewal-error", "");
+  form.elements.id.value = domain.id;
+  form.elements.renewedOn.value = new Date().toISOString().slice(0, 10);
+  form.elements.newExpiryDate.value = domain.expiryDate;
+  form.elements.cost.value = domain.price;
+  $("#renewal-domain-name").textContent = domain.name;
+  $("#renewal-dialog").showModal();
+}
+
+function openRenewalHistory(domain) {
+  $("#renewal-history-domain").textContent = domain.name;
+  const renewals = [...(domain.renewalHistory || [])].sort((a, b) => b.renewedOn.localeCompare(a.renewedOn));
+  $("#renewal-history-list").innerHTML = renewals.map((renewal) => `
+    <div class="management-row">
+      <span class="management-avatar group-avatar">↻</span>
+      <span class="management-copy"><strong>${escapeHtml(dateFormatter.format(new Date(`${renewal.renewedOn}T00:00:00Z`)))} · ${currencyFormatter().format(renewal.cost)}</strong>
+      <small>${escapeHtml(renewal.previousExpiryDate)} → ${escapeHtml(renewal.newExpiryDate)}${renewal.note ? ` · ${escapeHtml(renewal.note)}` : ""}</small>
+      <small>Recorded by ${escapeHtml(renewal.recordedBy)}</small></span>
+    </div>
+  `).join("") || '<p class="field-hint">No renewals recorded yet.</p>';
+  $("#renewal-history-dialog").showModal();
+}
+
+async function openAuditLog() {
+  const entries = await api("/api/audit");
+  $("#audit-list").innerHTML = entries.map((entry) => `
+    <div class="management-row">
+      <span class="management-avatar">${escapeHtml((entry.actor || "?")[0].toUpperCase())}</span>
+      <span class="management-copy"><strong>${escapeHtml(entry.actor)} ${escapeHtml(entry.action)}${entry.domain ? ` · ${escapeHtml(entry.domain)}` : ""}</strong>
+      <small>${escapeHtml(Array.isArray(entry.details) ? entry.details.join(", ") : "")}</small></span>
+      <time>${escapeHtml(new Date(entry.at).toLocaleString())}</time>
+    </div>
+  `).join("") || '<p class="field-hint">No changes recorded yet.</p>';
+  $("#audit-dialog").showModal();
+}
+
+function openBackupDialog() {
+  setFormError("#backup-error", "");
+  $("#backup-file").value = "";
+  $("#restore-backup-button").disabled = true;
+  $("#backup-dialog").showModal();
+}
+
 $("#add-domain-button").addEventListener("click", () => openDomainDialog());
 $("#empty-add-button").addEventListener("click", () => openDomainDialog());
 $("#settings-button").addEventListener("click", openSettings);
@@ -344,6 +535,139 @@ $("#manage-users-button").addEventListener("click", () => openUsers().catch((err
 $("#manage-groups-button").addEventListener("click", () => openGroups().catch((error) => showToast(error.message)));
 $("#domain-search").addEventListener("input", (event) => {
   state.query = event.target.value.trim();
+  render();
+});
+$("#group-filter").addEventListener("change", (event) => {
+  state.groupFilter = event.target.value;
+  render();
+});
+$("#expiry-filter").addEventListener("change", (event) => {
+  state.expiryFilter = event.target.value;
+  render();
+});
+$("#auto-renew-filter").addEventListener("change", (event) => {
+  state.autoRenewFilter = event.target.value;
+  render();
+});
+$("#ssl-filter").addEventListener("change", (event) => {
+  state.sslFilter = event.target.value;
+  render();
+});
+$("#sort-by").addEventListener("change", (event) => {
+  state.sortBy = event.target.value;
+  render();
+});
+$("#sort-direction").addEventListener("click", () => {
+  state.sortDirection *= -1;
+  render();
+});
+$("#select-all-domains").addEventListener("change", (event) => {
+  $$("#domain-list [data-select-domain]").forEach((checkbox) => {
+    if (event.target.checked) state.selectedIds.add(checkbox.dataset.selectDomain);
+    else state.selectedIds.delete(checkbox.dataset.selectDomain);
+  });
+  render();
+});
+$("#domain-list").addEventListener("change", (event) => {
+  const checkbox = event.target.closest("[data-select-domain]");
+  if (!checkbox) return;
+  if (checkbox.checked) state.selectedIds.add(checkbox.dataset.selectDomain);
+  else state.selectedIds.delete(checkbox.dataset.selectDomain);
+  render();
+});
+$("#domain-form").elements.useGlobalReminders.addEventListener("change", (event) => {
+  $("#domain-reminder-overrides").classList.toggle("hidden", event.target.checked);
+});
+$("#export-domains-button").addEventListener("click", async () => {
+  try {
+    await downloadFile("/api/domains/export.csv", "domain-ledger-domains.csv");
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+$("#export-selected-button").addEventListener("click", () => {
+  const selected = state.domains.filter((domain) => state.selectedIds.has(domain.id));
+  downloadText(createDomainsCsv(selected), "domain-ledger-selected-domains.csv", "text/csv;charset=utf-8");
+});
+$("#import-domains-button").addEventListener("click", () => $("#csv-import-file").click());
+$("#csv-import-file").addEventListener("change", async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  try {
+    const result = await api("/api/domains/import.csv", {
+      method: "POST",
+      headers: { "content-type": "text/csv" },
+      body: await file.text(),
+    });
+    await loadState();
+    $("#import-summary").textContent = `Imported ${result.imported} domain(s); skipped ${result.duplicates} duplicate(s).`;
+    $("#import-errors").innerHTML = result.errors.map((item) =>
+      `<p class="import-error">Row ${item.row}${item.name ? ` (${escapeHtml(item.name)})` : ""}: ${escapeHtml(item.error)}</p>`,
+    ).join("") || '<p class="field-hint">No row errors.</p>';
+    $("#import-results-dialog").showModal();
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    event.target.value = "";
+  }
+});
+$("#backup-button").addEventListener("click", openBackupDialog);
+$("#audit-log-button").addEventListener("click", () => openAuditLog().catch((error) => showToast(error.message)));
+$("#download-backup-button").addEventListener("click", async () => {
+  try {
+    await downloadFile("/api/backup", "domain-ledger-backup.json");
+    showToast("Full backup downloaded. Store it securely.");
+  } catch (error) {
+    setFormError("#backup-error", error.message);
+  }
+});
+$("#backup-file").addEventListener("change", (event) => {
+  $("#restore-backup-button").disabled = !event.target.files.length;
+  setFormError("#backup-error", "");
+});
+$("#restore-backup-button").addEventListener("click", async () => {
+  const file = $("#backup-file").files[0];
+  if (!file || !window.confirm("Restore this backup? This replaces all current users, groups, domains, settings, and history.")) return;
+  $("#restore-backup-button").disabled = true;
+  setFormError("#backup-error", "");
+  try {
+    const backupText = await file.text();
+    JSON.parse(backupText);
+    await api("/api/backup/restore", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: backupText,
+    });
+    $("#backup-dialog").close();
+    await loadState();
+    showToast("Backup restored.");
+  } catch (error) {
+    setFormError("#backup-error", error.message);
+  } finally {
+    $("#restore-backup-button").disabled = !$("#backup-file").files.length;
+  }
+});
+$("#apply-bulk-button").addEventListener("click", async () => {
+  const input = { ids: [...state.selectedIds] };
+  const autoRenew = $("#bulk-auto-renew").value;
+  const registrar = $("#bulk-registrar").value.trim();
+  if (autoRenew !== "unchanged") input.autoRenew = autoRenew === "null" ? null : autoRenew === "true";
+  if (registrar) input.registrar = registrar;
+  if (Object.keys(input).length === 1) {
+    showToast("Choose an auto-renew value or enter a registrar.");
+    return;
+  }
+  try {
+    const result = await api("/api/domains/bulk", { method: "PATCH", body: JSON.stringify(input) });
+    state.selectedIds.clear();
+    await loadState();
+    showToast(`Updated ${result.updated} domain(s).`);
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+$("#clear-selection-button").addEventListener("click", () => {
+  state.selectedIds.clear();
   render();
 });
 window.addEventListener("hashchange", updateActiveSection);
@@ -546,8 +870,16 @@ async function signOut() {
 $("#domain-list").addEventListener("click", (event) => {
   const editButton = event.target.closest("[data-edit]");
   const deleteButton = event.target.closest("[data-delete]");
+  const renewalButton = event.target.closest("[data-renew]");
+  const historyButton = event.target.closest("[data-history]");
   if (editButton) {
     openDomainDialog(state.domains.find((domain) => domain.id === editButton.dataset.edit));
+  }
+  if (renewalButton) {
+    openRenewalDialog(state.domains.find((domain) => domain.id === renewalButton.dataset.renew));
+  }
+  if (historyButton) {
+    openRenewalHistory(state.domains.find((domain) => domain.id === historyButton.dataset.history));
   }
   if (deleteButton) {
     const domain = state.domains.find((item) => item.id === deleteButton.dataset.delete);
@@ -566,6 +898,17 @@ $("#domain-form").addEventListener("submit", async (event) => {
     expiryDate: form.elements.expiryDate.value,
     price: form.elements.price.value,
     notes: form.elements.notes.value,
+    registrar: form.elements.registrar.value,
+    renewalUrl: form.elements.renewalUrl.value,
+    responsible: form.elements.responsible.value,
+    autoRenew: form.elements.autoRenew.value === "" ? null : form.elements.autoRenew.value === "true",
+    sslMonitoringEnabled: form.elements.sslMonitoringEnabled.checked,
+    reminderDays: form.elements.useGlobalReminders.checked
+      ? null
+      : $$('input[name="domainReminderDays"]:checked', form).map((checkbox) => Number(checkbox.value)),
+    notificationChannels: form.elements.useGlobalReminders.checked
+      ? null
+      : $$('input[name="domainNotificationChannels"]:checked', form).map((checkbox) => checkbox.value),
     groupIds: $$('input[name="domainGroupId"]:checked', form).map((checkbox) => checkbox.value),
   };
   $("#domain-save-button").disabled = true;
@@ -578,10 +921,39 @@ $("#domain-form").addEventListener("submit", async (event) => {
     $("#domain-dialog").close();
     await loadState();
     showToast(id ? "Domain details updated." : "Domain added to your portfolio.");
+    if (input.sslMonitoringEnabled) {
+      setTimeout(() => loadState().catch((error) => showToast(error.message)), 1500);
+    }
   } catch (error) {
     setFormError("#domain-error", error.message);
   } finally {
     $("#domain-save-button").disabled = false;
+  }
+});
+
+$("#renewal-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = $("#renewal-save-button");
+  button.disabled = true;
+  setFormError("#renewal-error", "");
+  try {
+    await api(`/api/domains/${encodeURIComponent(form.elements.id.value)}/renewals`, {
+      method: "POST",
+      body: JSON.stringify({
+        renewedOn: form.elements.renewedOn.value,
+        newExpiryDate: form.elements.newExpiryDate.value,
+        cost: form.elements.cost.value,
+        note: form.elements.note.value,
+      }),
+    });
+    $("#renewal-dialog").close();
+    await loadState();
+    showToast("Renewal recorded.");
+  } catch (error) {
+    setFormError("#renewal-error", error.message);
+  } finally {
+    button.disabled = false;
   }
 });
 
