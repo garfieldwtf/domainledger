@@ -6,12 +6,36 @@ A self-hosted domain renewal tracker. Add domains, set their expiry and renewal 
 
 ```sh
 cp .env.example .env
-# Edit .env and replace APP_PASSWORD with a unique, long passphrase.
+# Edit .env and set APP_PASSWORD to a unique, long passphrase.
 npm install
 npm start
 ```
 
 Requires Node.js 20.12 or newer. Open [http://127.0.0.1:3000](http://127.0.0.1:3000), then sign in with the username and password from `.env`. The server refuses to start without an `APP_PASSWORD` of at least 8 characters. It binds to loopback by default; set `HOST=0.0.0.0` only when running behind an HTTPS reverse proxy. Set `PORT` to change the listening port.
+
+## Run with Docker Compose
+
+Requires Docker Engine and the Docker Compose plugin. The Compose setup builds the app image, runs it as the unprivileged `node` user, and keeps the SQLite database in a persistent named volume.
+
+```sh
+cp .env.example .env
+# Edit .env and replace APP_PASSWORD with a unique, long passphrase.
+docker compose up -d --build
+```
+
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000) and sign in with the credentials from `.env`. Compose publishes the app on the host's loopback interface only, so it is not directly reachable from the public internet. For a public deployment, put it behind an HTTPS reverse proxy and keep the app port private. To use a different local port, change `PORT` in `.env`.
+
+Useful commands:
+
+```sh
+docker compose logs -f app  # view logs
+docker compose restart app  # restart the app
+docker compose down         # stop containers; keep the database volume
+```
+
+The database persists in the `domain-ledger-data` Docker volume mounted at `/app/data`. Back up using the app's **Backups** page, or stop the service before copying the volume/database files. **Do not run `docker compose down -v` unless you intend to delete the database volume and all stored app data.** The `.dockerignore` file prevents local credentials, database files, Git history, and dependencies from being copied into the image.
+
+To move an existing installation into Docker, create a full backup in the existing app, start the Compose app, then sign in and restore that backup from **Backups**. The backup contains credentials and password hashes, so transfer and store it securely.
 
 ## Accounts, roles, and groups
 
