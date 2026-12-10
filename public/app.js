@@ -419,15 +419,15 @@ function render() {
       : `<button class="row-action" type="button" data-registrar-api-autorenew="${escapeHtml(domain.id)}" data-enabled="true" title="Enable auto-renew at the registrar via API">Auto-renew on</button>`;
     const actions = `<div class="row-actions">${domain.canManage ? `<button class="row-action" type="button" data-acknowledge="${escapeHtml(domain.id)}">Acknowledge</button><button class="row-action" type="button" data-snooze="${escapeHtml(domain.id)}">Snooze</button><button class="row-action" type="button" data-check-registration-expiry="${escapeHtml(domain.id)}">Check expiry</button><button class="row-action" type="button" data-check-registrar-api="${escapeHtml(domain.id)}">Check via API</button><button class="row-action" type="button" data-sync-registrar-api="${escapeHtml(domain.id)}" title="Fetch expiry, auto-renew, and renewal price from the registrar API and update this domain">Sync</button>${autoRenewToggle}<button class="row-action" type="button" data-registrar-api-renew="${escapeHtml(domain.id)}" title="Renew this domain at the registrar via API">Renew via API</button><button class="row-action" type="button" data-edit="${escapeHtml(domain.id)}">Edit</button><button class="row-action" type="button" data-renew="${escapeHtml(domain.id)}">Renew</button><button class="row-action delete" type="button" data-delete="${escapeHtml(domain.id)}" aria-label="Remove ${escapeHtml(domain.name)}">Remove</button>` : ""}<button class="row-action" type="button" data-history="${escapeHtml(domain.id)}">History</button></div>`;
     return `<tr>
-      <td class="select-column">${domain.canManage ? `<input class="domain-select" type="checkbox" data-select-domain="${escapeHtml(domain.id)}" aria-label="Select ${escapeHtml(domain.name)}" ${state.selectedIds.has(domain.id) ? "checked" : ""}>` : ""}</td>
-      <td><div class="domain-cell"><span class="domain-favicon">${escapeHtml(domain.name[0].toUpperCase())}</span><span class="domain-name"><strong>${escapeHtml(domain.name)}</strong>${noteWithWorkflow}</span></div></td>
-      <td>${registrar}</td>
-      <td>${expiryCell}</td>
-      <td><span class="time-badge ${tone}">${days < 0 ? "!" : "◷"} ${escapeHtml(relativeTime(days))}</span></td>
-      <td><span class="renewal-price">${formatPrice(domain.price)}</span></td>
-      <td><span class="auto-renew-status ${autoRenew[1]}">${autoRenew[0]}</span></td>
-      <td>${sslStatus}</td>
-      <td>${actions}</td>
+      <td class="select-column" data-label="">${domain.canManage ? `<input class="domain-select" type="checkbox" data-select-domain="${escapeHtml(domain.id)}" aria-label="Select ${escapeHtml(domain.name)}" ${state.selectedIds.has(domain.id) ? "checked" : ""}>` : ""}</td>
+      <td data-label="Domain"><div class="domain-cell"><span class="domain-favicon">${escapeHtml(domain.name[0].toUpperCase())}</span><span class="domain-name"><strong>${escapeHtml(domain.name)}</strong>${noteWithWorkflow}</span></div></td>
+      <td data-label="Registrar">${registrar}</td>
+      <td data-label="Expiry date">${expiryCell}</td>
+      <td data-label="Days left"><span class="time-badge ${tone}">${days < 0 ? "!" : "◷"} ${escapeHtml(relativeTime(days))}</span></td>
+      <td data-label="Renewal cost"><span class="renewal-price">${formatPrice(domain.price)}</span></td>
+      <td data-label="Auto-renew"><span class="auto-renew-status ${autoRenew[1]}">${autoRenew[0]}</span></td>
+      <td data-label="SSL certificate">${sslStatus}</td>
+      <td data-label="Actions">${actions}</td>
     </tr>`;
   }).join("");
   $("#empty-state").classList.toggle("hidden", state.domains.length > 0);
