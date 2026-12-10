@@ -11,20 +11,20 @@ npm install
 npm start
 ```
 
-Requires Node.js 20.12 or newer. Open [http://127.0.0.1:3000](http://127.0.0.1:3000), then sign in with the username and password from `.env`. The server refuses to start without an `APP_PASSWORD` of at least 14 characters. It binds to loopback by default; set `HOST=0.0.0.0` only when running behind an HTTPS reverse proxy. Set `PORT` to change the listening port.
+Requires Node.js 20.12 or newer. Open [http://127.0.0.1:3000](http://127.0.0.1:3000), then sign in with the username and password from `.env`. The server refuses to start without an `APP_PASSWORD` of at least 8 characters. It binds to loopback by default; set `HOST=0.0.0.0` only when running behind an HTTPS reverse proxy. Set `PORT` to change the listening port.
 
 ## Accounts, roles, and groups
 
-Configure `APP_USERNAME` and `APP_PASSWORD` as the initial main-admin credentials through deployment environment variables (or the ignored local `.env` file). User accounts and scrypt password hashes are stored in `data/tracker.json`; after the first startup, use the account settings page to change the admin password and create additional accounts. Login uses an HTTP-only SameSite session cookie, an eight-hour in-memory session, request-origin checks, and per-IP login rate limiting. Sessions end when the server restarts. Do not commit `.env` or `data/tracker.json`.
+Configure `APP_USERNAME` and `APP_PASSWORD` as the initial admin credentials through deployment environment variables (or the ignored local `.env` file). User accounts and scrypt password hashes are stored in the SQLite database `data/tracker.db`; after the first startup, use the account settings page to change the admin password and create additional accounts. Login uses an HTTP-only SameSite session cookie, an eight-hour in-memory session, request-origin checks, and per-IP login rate limiting. Sessions end when the server restarts. Do not commit `.env` or `data/tracker.db`.
 
-The main admin can manage every domain, user, group, and notification setting. Users may belong to multiple groups, with a separate **manager** or **member** role in each:
+There are just two account roles, plus per-group access for regular users:
 
-- **Group managers** can add, edit, and remove domains assigned to groups they manage. They cannot manage accounts, groups, or notification settings.
-- **Members** can view domains assigned to their groups but cannot change them.
+- **Admin** — full control: manages every domain (including unassigned ones), all user accounts and roles, groups, notification settings, exchange-rate refresh, and full backups/restore. The bootstrap account from `APP_USERNAME`/`APP_PASSWORD` starts as admin, and additional admins can be created from Manage users. The last enabled admin cannot be demoted, disabled, or removed.
+- **User** — access is scoped by groups. In each group a user is either a **manager** (can add, edit, and remove domains assigned to groups they manage) or a **member** (can view domains assigned to their groups but cannot change them). Users cannot manage accounts, groups, or notification settings.
 
-Only the main admin assigns group memberships and assigns domains to groups. Domains without group assignments are visible only to the main admin. Existing domain data is preserved when upgrading; older domains remain unassigned until the admin gives groups access.
+Only an admin assigns group memberships and assigns domains to groups. Domains without group assignments are visible only to admins. Existing domain data is preserved when upgrading; older domains remain unassigned until an admin gives groups access.
 
-For an online deployment, terminate HTTPS at a trusted reverse proxy and forward the original `Host` and `X-Forwarded-Proto` headers. Configure the environment variables through the hosting provider's secret settings, not in source control. The local JSON store is suitable for a single instance with persistent disk; do not run multiple replicas against the same JSON file. Back up `data/tracker.json`.
+For an online deployment, terminate HTTPS at a trusted reverse proxy and forward the original `Host` and `X-Forwarded-Proto` headers. Configure the environment variables through the hosting provider's secret settings, not in source control. The local SQLite store is suitable for a single instance with persistent disk; do not run multiple replicas against the same database file. Back up `data/tracker.db` (including its `-wal`/`-shm` sidecar files while the server is stopped, or use the in-app backup).
 
 ## GitHub Pages
 
@@ -34,13 +34,19 @@ GitHub Pages publishes a static project information page at [garfieldwtf.github.
 
 Open **Notification settings** to choose any combination of 30, 15, 10, 5, 3, 1, and 0 days before expiry. Add a 3-letter currency code and configure an SMTP server, a Telegram bot token and chat ID, or both. The test buttons save the entered settings and send a test notification.
 
+You can also add an optional second display currency — for example display currency `USD`, second currency `MYR`. The latest exchange rate is fetched automatically from the internet (open.er-api.com, with Frankfurter as fallback), refreshed on startup, hourly, and on demand via **Refresh latest rate** in Notification settings; the rate and its update time/source are stored with your settings. Stored prices remain in the display currency; converted amounts such as `$10.00 (≈ MYR 41.35)` are shown in the renewal budget, calendar, forecast, domain table, renewal history, and email/Telegram reminders. Typing a value in the Exchange rate field overrides the live rate manually until you refresh or clear it. Rates are stored to 6 decimal places. Notification settings also offers five dashboard themes (Amber, Ocean, Forest, Slate, Rose); the choice is saved with your settings and applied instantly.
+
 The app checks for due reminders at startup and hourly. Each successful channel/domain/expiry/day reminder is sent once. A notification includes the domain, expiry date, and renewal price. Failed attempts appear in the recent activity data returned by `/api/state` and are retried on a later check.
 
 For Telegram, create a bot with BotFather and obtain the target chat ID. The bot must be able to message that chat. For email, use an SMTP provider's host, port, TLS mode, username, and app password as applicable.
 
 ## Domain management
 
-Each domain can also store its registrar, renewal link, auto-renew status, and responsible contact. Use **Record renewal** after a renewal to update the current expiry and price while adding an entry to that domain's renewal history; ordinary edits do not create renewal-history entries.
+Each domain can also store its registrar (pick from the common-registrar list or type your own), renewal link, auto-renew status, and responsible contact. When you pick a known registrar and leave the renewal URL blank, it is filled in automatically with that registrar's domain-management page, and the registrar name in the table links straight to it (you can still override the URL with your own). Auto-renew is only a tag for your own tracking — Domain Ledger never instructs a registrar to renew anything; enable auto-renew at the registrar itself and record the status here. Use **Record renewal** after a renewal to update the current expiry and price while adding an entry to that domain's renewal history; ordinary edits do not create renewal-history entries.
+
+Optionally, add registrar API credentials under **Notification settings → Registrar API** (Porkbun API key + secret, Spaceship API key + secret, InternetBS API key + password, Namecheap API user + key + whitelisted client IP, or a Cloudflare API token + account ID). Keys are stored only on this server and are never sent back to the browser. With credentials saved, each domain row gains a **Check via API** button that fetches the domain's expiry date, auto-renew status, and current renewal price from the registrar; the result is shown separately and only replaces the saved values when you click **Apply API result**, the same way RDAP/WHOIS detection works. Domains at other registrars keep using the RDAP/WHOIS **Check expiry** button.
+
+Where the registrar's API supports it, rows also offer **Auto-renew on/off** (Porkbun and Spaceship) to enable or disable auto-renew at the registrar itself, and **Renew via API** (Porkbun, Spaceship, Namecheap, InternetBS) to renew the domain for 1–10 years charged to your registrar account balance; the renewal is recorded in the domain's renewal history. Namecheap, InternetBS, and Cloudflare do not expose an auto-renew toggle in their APIs, and Cloudflare's API does not support renewals or pricing yet — those actions return a clear message instead of failing silently.
 
 Reminder days and channels can be overridden per domain, or inherited from the global settings. Per-domain channel choices still use the global email and Telegram destinations. The domain list supports search, group/expiry/auto-renew/SSL filters, sorting, and bulk auto-renew or registrar updates.
 
@@ -52,11 +58,17 @@ Registration expiry checks are also opt-in per domain. When enabled, the server 
 
 The activity log records recent domain, renewal, user, group, and settings changes. Users see domain events only for domains they can access; account/group administration events are admin-only.
 
-Main admins can download or restore a full backup from **Backups**. A backup contains all app data, including notification credentials and password hashes; protect it like a secret. Restore replaces the current data and requires the currently signed-in main admin account to exist in the backup.
+The overview includes a 90-day renewal calendar and a 12-month renewal-cost forecast. Domains have a renewal workflow status (`planned`, `awaiting approval`, `renewed`, or `missed`) and can store invoice links. Renewal records can also store invoice and receipt links.
+
+Notification reminders can be acknowledged or snoozed from a domain row. Reminders paused through snoozing are skipped until the snooze date. A generic JSON webhook is also available in notification settings for Slack, Discord, or custom integrations.
+
+Each account can opt into TOTP two-factor authentication from account settings. Add the displayed setup secret to an authenticator app, verify the first code, and future sign-ins will require a 6-digit code.
+
+Admins can download or restore a full backup from **Backups**. A backup contains all app data, including notification credentials and password hashes; protect it like a secret. Restore replaces the current data and requires the currently signed-in admin account to exist in the backup.
 
 ## Data and deployment
 
-The app uses a JSON file (`data/tracker.json`), not a SQL database. Notification credentials, user accounts, group assignments, domain data, renewal history, and audit entries are stored there; restrict access to the server and its `data/` directory. The store is intended for one Node.js instance with persistent disk, not multiple replicas sharing the same file. Back up `data/tracker.json` or use the admin backup feature to preserve your data.
+The app uses a SQLite database (`data/tracker.db`, via `better-sqlite3` in WAL mode). Notification credentials, user accounts, group assignments, domain data, renewal history, and audit entries are stored there; restrict access to the server and its `data/` directory. The store is intended for one Node.js instance with persistent disk, not multiple replicas sharing the same file. Back up `data/tracker.db` or use the admin backup feature (JSON export/import) to preserve your data. On first start, a legacy `data/tracker.json` file is automatically migrated into SQLite and left in place as a fallback.
 
 ## Tests
 

@@ -3,7 +3,30 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { createApplication, daysUntilExpiry, isPublicIpAddress, normalizeDomain, parseExpiry } = require("../server");
+const { createApplication, daysUntilExpiry, formatPriceWithSecondary, isPublicIpAddress, normalizeDomain, parseExpiry, parseLiveExchangeRate, registrarApiProviderFor, registrarRenewalUrl, roundExchangeRate, secondaryCurrencyConfig } = require("../server");
+const Database = require("better-sqlite3");
+
+function readStoredData(dataDir) {
+  const database = new Database(path.join(dataDir, "tracker.db"), { readonly: true });
+  try {
+    const settings = {};
+    for (const row of database.prepare("SELECT key, value FROM settings").all()) {
+      settings[row.key] = row.value === null ? null : JSON.parse(row.value);
+    }
+    const groupIdsByDomain = new Map();
+    for (const row of database.prepare("SELECT domain_id, group_id FROM domain_groups").all()) {
+      if (!groupIdsByDomain.has(row.domain_id)) groupIdsByDomain.set(row.domain_id, []);
+      groupIdsByDomain.get(row.domain_id).push(row.group_id);
+    }
+    const domains = database.prepare("SELECT * FROM domains").all().map((row) => ({
+      ...row,
+      groupIds: groupIdsByDomain.get(row.id) || [],
+    }));
+    return { settings, domains };
+  } finally {
+    database.close();
+  }
+}
 
 test("normalizes valid domains and rejects malformed names", () => {
   assert.equal(normalizeDomain("  ExAmPle.COM. "), "example.com");
@@ -36,9 +59,145 @@ test("allows only public IP ranges for SSL certificate checks", () => {
   }
 });
 
+test("formats a second currency with conversion when configured", () => {
+  assert.deepEqual(
+    secondaryCurrencyConfig({ currency: "USD", secondaryCurrency: "MYR", exchangeRate: 4.2 }),
+    { secondaryCurrency: "MYR", exchangeRate: 4.2, exchangeRateUpdatedAt: null, exchangeRateSource: null },
+  );
+  assert.deepEqual(
+    secondaryCurrencyConfig({ currency: "USD", secondaryCurrency: "USD", exchangeRate: 4.2 }),
+    { secondaryCurrency: "", exchangeRate: null, exchangeRateUpdatedAt: null, exchangeRateSource: null },
+  );
+  assert.deepEqual(
+    secondaryCurrencyConfig({ currency: "USD", secondaryCurrency: "MYR", exchangeRate: 0 }),
+    { secondaryCurrency: "", exchangeRate: null, exchangeRateUpdatedAt: null, exchangeRateSource: null },
+  );
+  const converted = formatPriceWithSecondary(10, { currency: "USD", secondaryCurrency: "MYR", exchangeRate: 4.2 });
+  assert.match(converted, /\$10\.00/);
+  assert.match(converted, /42\.00/);
+  assert.equal(formatPriceWithSecondary(10, { currency: "USD" }), new Intl.NumberFormat("en", { style: "currency", currency: "USD" }).format(10));
+  assert.deepEqual(
+    parseLiveExchangeRate({ rates: { MYR: 4.134725 }, time_last_update_utc: "Thu, 10 Dec 2026 00:02:32 +0000" }, "USD", "MYR"),
+    { exchangeRate: 4.134725, exchangeRateUpdatedAt: "2026-12-10T00:02:32.000Z", base: "USD" },
+  );
+  assert.equal(parseLiveExchangeRate({ rates: {} }, "USD", "MYR"), null);
+  assert.equal(roundExchangeRate(4.13472549), 4.134725);
+  assert.equal(roundExchangeRate(4.1347255), 4.134726);
+  assert.equal(roundExchangeRate(0.0000014), 0.000001);
+  assert.deepEqual(
+    parseLiveExchangeRate({ rates: { MYR: 4.13472549 } }, "USD", "MYR").exchangeRate,
+    4.134725,
+  );
+});
+
 test("requires a configured, sufficiently long admin password", () => {
   assert.throws(() => createApplication({ dataDir: "/tmp/unused-domain-ledger-test" }), /APP_PASSWORD/);
   assert.throws(() => createApplication({ authPassword: "short" }), /APP_PASSWORD/);
+  assert.throws(() => createApplication({ authPassword: "1234567" }), /at least 8 characters/);
+  assert.doesNotThrow(() => createApplication({ authPassword: "12345678", dataDir: "/tmp/unused-domain-ledger-test" }));
+});
+
+test("fetches the latest exchange rate from the internet when none is set", async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "domain-ledger-live-fx-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  let fetchCalls = 0;
+  const app = createApplication({
+    dataDir,
+    checkIntervalMs: 60_000,
+    authUsername: "test-admin",
+    authPassword: "test-passphrase-long-enough",
+    exchangeRateFetcher: async (base, target) => {
+      fetchCalls += 1;
+      assert.equal(base, "USD");
+      assert.equal(target, "MYR");
+      return { exchangeRate: 4.134725, exchangeRateUpdatedAt: "2026-12-10T00:02:32.000Z", exchangeRateSource: "open.er-api.com" };
+    },
+  });
+  await app.start();
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve, reject) => app.server.close((error) => error ? reject(error) : resolve())));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const loginResponse = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: baseUrl },
+    body: JSON.stringify({ username: "test-admin", password: "test-passphrase-long-enough" }),
+  });
+  assert.equal(loginResponse.status, 200);
+  const cookie = loginResponse.headers.get("set-cookie").split(";")[0];
+  const authHeaders = { cookie, origin: baseUrl };
+
+  const settingsResponse = await fetch(`${baseUrl}/api/settings`, {
+    method: "PUT",
+    headers: { "content-type": "application/json", ...authHeaders },
+    body: JSON.stringify({
+      reminders: [30], currency: "USD", secondaryCurrency: "MYR", exchangeRate: "",
+      email: {}, telegram: {},
+    }),
+  });
+  assert.equal(settingsResponse.status, 200);
+  const publicSettings = await settingsResponse.json();
+  assert.equal(publicSettings.secondaryCurrency, "MYR");
+  assert.equal(publicSettings.exchangeRate, 4.134725);
+  assert.equal(publicSettings.exchangeRateSource, "open.er-api.com");
+  assert.ok(fetchCalls >= 1);
+
+  const refreshResponse = await fetch(`${baseUrl}/api/exchange-rate/refresh`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...authHeaders },
+    body: "{}",
+  });
+  assert.equal(refreshResponse.status, 200);
+  const refreshed = await refreshResponse.json();
+  assert.equal(refreshed.exchangeRate, 4.134725);
+  assert.equal(refreshed.secondaryCurrency, "MYR");
+
+  const stored = readStoredData(dataDir);
+  assert.equal(stored.settings.exchangeRate, 4.134725);
+  assert.equal(stored.settings.exchangeRateUpdatedAt, "2026-12-10T00:02:32.000Z");
+});
+
+test("migrates a legacy tracker.json store into SQLite on first start", async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "domain-ledger-migrate-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dataDir, "tracker.json"), JSON.stringify({
+    domains: [{
+      id: "legacy-domain", name: "legacy.example", expiryDate: "2027-01-01", price: 12,
+      notes: "keep me", createdAt: "2026-01-01T00:00:00.000Z", registrar: "Porkbun",
+      autoRenew: true, renewalHistory: [],
+    }],
+    groups: [{ id: "legacy-group", name: "Legacy", createdAt: "2026-01-01T00:00:00.000Z" }],
+    users: [],
+    settings: { currency: "EUR", theme: "ocean" },
+    history: [],
+    auditLog: [],
+  }));
+  const app = createApplication({
+    dataDir,
+    checkIntervalMs: 60_000,
+    authUsername: "test-admin",
+    authPassword: "test-passphrase-long-enough",
+  });
+  await app.start();
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve, reject) => app.server.close((error) => error ? reject(error) : resolve())));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const login = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: baseUrl },
+    body: JSON.stringify({ username: "test-admin", password: "test-passphrase-long-enough" }),
+  });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get("set-cookie").split(";")[0];
+  const state = await (await fetch(`${baseUrl}/api/state`, { headers: { cookie } })).json();
+  assert.equal(state.domains.length, 1);
+  assert.equal(state.domains[0].name, "legacy.example");
+  assert.equal(state.domains[0].notes, "keep me");
+  assert.equal(state.domains[0].autoRenew, true);
+  assert.equal(state.currency, "EUR");
+  assert.equal(state.theme, "ocean");
+  const stored = readStoredData(dataDir);
+  assert.equal(stored.domains[0].name, "legacy.example");
+  assert.equal(stored.settings.currency, "EUR");
 });
 
 test("supports domain metadata, reminders, CSV, renewals, audit, and full backups", async (t) => {
@@ -372,11 +531,21 @@ test("domain API persists edits and does not expose notification credentials", a
   });
   assert.equal(updatedResponse.status, 200);
 
+  const badSecondary = await fetch(`${baseUrl}/api/settings`, {
+    method: "PUT",
+    headers: { "content-type": "application/json", ...authHeaders },
+    body: JSON.stringify({
+      reminders: [30], currency: "USD", secondaryCurrency: "MYR", exchangeRate: -1,
+      email: {}, telegram: {},
+    }),
+  });
+  assert.equal(badSecondary.status, 400);
+
   const settingsResponse = await fetch(`${baseUrl}/api/settings`, {
     method: "PUT",
     headers: { "content-type": "application/json", ...authHeaders },
     body: JSON.stringify({
-      reminders: [30, 0], currency: "EUR",
+      reminders: [30, 0], currency: "EUR", secondaryCurrency: "MYR", exchangeRate: 4.134725, theme: "ocean",
       email: { enabled: true, host: "smtp.example.net", port: 587, user: "me", password: "secret", from: "me@example.net", to: "me@example.net" },
       telegram: { enabled: true, botToken: "bot-secret", chatId: "123" },
     }),
@@ -386,11 +555,25 @@ test("domain API persists edits and does not expose notification credentials", a
   assert.equal(publicSettings.email.passwordConfigured, true);
   assert.equal(publicSettings.email.configured, true);
   assert.equal(publicSettings.telegram.botTokenConfigured, true);
+  assert.equal(publicSettings.secondaryCurrency, "MYR");
+  assert.equal(publicSettings.exchangeRate, 4.134725);
+  assert.equal(publicSettings.theme, "ocean");
   assert.equal(JSON.stringify(publicSettings).includes("secret"), false);
 
-  const stored = JSON.parse(await fs.readFile(path.join(dataDir, "tracker.json"), "utf8"));
-  assert.equal(stored.domains[0].expiryDate, "2028-05-01");
+  const stateResponse = await fetch(`${baseUrl}/api/state`, { headers: { cookie } });
+  assert.equal(stateResponse.status, 200);
+  const stateBody = await stateResponse.json();
+  assert.equal(stateBody.currency, "EUR");
+  assert.equal(stateBody.secondaryCurrency, "MYR");
+  assert.equal(stateBody.exchangeRate, 4.134725);
+  assert.equal(stateBody.theme, "ocean");
+
+  const stored = readStoredData(dataDir);
+  assert.equal(stored.domains[0].expiry_date, "2028-05-01");
   assert.equal(stored.settings.telegram.botToken, "bot-secret");
+  assert.equal(stored.settings.secondaryCurrency, "MYR");
+  assert.equal(stored.settings.exchangeRate, 4.134725);
+  assert.equal(stored.settings.theme, "ocean");
 
   const csrfRejected = await fetch(`${baseUrl}/api/domains`, {
     method: "POST",
@@ -498,7 +681,7 @@ test("migrates existing domains and enforces group-scoped user roles", async (t)
     name: "shared.example", expiryDate: "2028-05-01", price: 22, notes: "", groupIds: [operationsId],
   });
   assert.equal(managerEdit.response.status, 200);
-  const saved = JSON.parse(await fs.readFile(path.join(dataDir, "tracker.json"), "utf8"));
+  const saved = readStoredData(dataDir);
   assert.deepEqual(saved.domains.find((domain) => domain.id === sharedDomainId).groupIds.sort(), [operationsId, confidentialId].sort());
   const outOfScopeEdit = await call(managerCookie, `/api/domains/${confidentialDomainId}`, "PUT", {
     name: "confidential.example", expiryDate: "2028-06-01", price: 9, groupIds: [confidentialId],
@@ -542,4 +725,590 @@ test("migrates existing domains and enforces group-scoped user roles", async (t)
   assert.equal(disabled.response.status, 200);
   const disabledSession = await call(managerCookie, "/api/state");
   assert.equal(disabledSession.response.status, 401);
+
+  // Two account roles only: Admin (full access) and User (group manager/member).
+  // A second admin can be created, and the last admin cannot be demoted,
+  // disabled, or removed.
+  const mainStatus = await call(adminCookie, "/api/auth/status");
+  assert.equal(mainStatus.body.user.role, "admin");
+  assert.equal(mainStatus.body.user.canManageUsers, true);
+  assert.equal(mainStatus.body.user.canManageSettings, true);
+
+  created = await call(adminCookie, "/api/users", "POST", {
+    username: "second-admin", password: "second-admin-passphrase", role: "admin",
+  });
+  assert.equal(created.response.status, 201);
+  assert.equal(created.body.role, "admin");
+  assert.equal(created.body.canManageUsers, true);
+  const secondAdminId = created.body.id;
+
+  const secondAdminCookie = await login("second-admin", "second-admin-passphrase");
+  result = await call(secondAdminCookie, "/api/state");
+  assert.equal(result.response.status, 200);
+  assert.notEqual(result.body.settings, null);
+  assert.ok(result.body.domains.length >= 3);
+  assert.equal((await call(secondAdminCookie, "/api/users")).response.status, 200);
+
+  const demoted = await call(adminCookie, `/api/users/${secondAdminId}`, "PUT", {
+    enabled: true, role: "user", groupRoles: { [operationsId]: "member" },
+  });
+  assert.equal(demoted.response.status, 200);
+  assert.equal(demoted.body.role, "user");
+  const promoted = await call(adminCookie, `/api/users/${secondAdminId}`, "PUT", {
+    enabled: true, role: "admin", groupRoles: {},
+  });
+  assert.equal(promoted.response.status, 200);
+  assert.equal(promoted.body.role, "admin");
+
+  const allUsers = await call(adminCookie, "/api/users");
+  const bootstrapAdminId = allUsers.body.find((item) => item.username === "test-admin").id;
+  assert.equal((await call(adminCookie, `/api/users/${bootstrapAdminId}`, "PUT", {
+    enabled: true, role: "user", groupRoles: {},
+  })).response.status, 403);
+  assert.equal((await call(adminCookie, `/api/users/${bootstrapAdminId}`, "PUT", {
+    enabled: false, role: "admin", groupRoles: {},
+  })).response.status, 403);
+  assert.equal((await call(adminCookie, `/api/users/${bootstrapAdminId}`, "DELETE")).response.status, 403);
+});
+
+test("maps known registrars to renewal URLs and API providers", () => {
+  assert.equal(registrarRenewalUrl("Porkbun"), "https://porkbun.com/account/domains");
+  assert.equal(registrarRenewalUrl("  namecheap "), "https://www.namecheap.com/myaccount/");
+  assert.equal(registrarRenewalUrl("Unknown Registrar"), "");
+  assert.equal(registrarApiProviderFor("Porkbun")?.providerId, "porkbun");
+  assert.equal(registrarApiProviderFor("Spaceship")?.providerId, "spaceship");
+  assert.equal(registrarApiProviderFor("Cloudflare Registrar")?.providerId, "cloudflare");
+  assert.equal(registrarApiProviderFor("GoDaddy"), null);
+});
+
+test("auto-fills the renewal URL from the registrar and checks expiry via the registrar API", async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "domain-ledger-registrar-api-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const seenRequests = [];
+  const app = createApplication({
+    dataDir,
+    checkIntervalMs: 60_000,
+    authUsername: "test-admin",
+    authPassword: "test-passphrase-long-enough",
+    registrarApiFetcher: async (url, options) => {
+      seenRequests.push({ url, options });
+      const payload = url.includes("checkDomain")
+        ? { status: "SUCCESS", response: { avail: "no", additional: { renewal: { price: "11.50" } } } }
+        : { status: "SUCCESS", domains: [{ domain: "api.example", expiryDate: "2028-03-04", autoRenew: true }] };
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(payload),
+      };
+    },
+  });
+  await app.start();
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve, reject) => app.server.close((error) => error ? reject(error) : resolve())));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const loginResponse = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: baseUrl },
+    body: JSON.stringify({ username: "test-admin", password: "test-passphrase-long-enough" }),
+  });
+  assert.equal(loginResponse.status, 200);
+  const cookie = loginResponse.headers.get("set-cookie").split(";")[0];
+  async function call(pathname, method = "GET", body) {
+    const response = await fetch(`${baseUrl}${pathname}`, {
+      method,
+      headers: { cookie, origin: baseUrl, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const result = response.headers.get("content-type")?.includes("application/json")
+      ? await response.json()
+      : await response.text();
+    return { response, body: result };
+  }
+
+  const created = await call("/api/domains", "POST", {
+    name: "api.example",
+    expiryDate: "2027-03-04",
+    price: 12,
+    registrar: "Porkbun",
+    autoRenew: false,
+    sslMonitoringEnabled: false,
+  });
+  assert.equal(created.response.status, 201);
+  assert.equal(created.body.renewalUrl, "https://porkbun.com/account/domains");
+  const domainId = created.body.id;
+
+  const custom = await call("/api/domains", "POST", {
+    name: "custom.example",
+    expiryDate: "2027-03-04",
+    price: 12,
+    registrar: "Porkbun",
+    renewalUrl: "https://example.com/my-renew-page",
+    sslMonitoringEnabled: false,
+  });
+  assert.equal(custom.response.status, 201);
+  assert.equal(custom.body.renewalUrl, "https://example.com/my-renew-page");
+
+  const unconfigured = await call(`/api/domains/${domainId}/check-registrar-api`, "POST", {});
+  assert.equal(unconfigured.response.status, 422);
+  assert.match(unconfigured.body.error, /Porkbun API credentials/);
+
+  const settings = await call("/api/settings", "PUT", {
+    reminders: [30],
+    currency: "USD",
+    email: {},
+    telegram: {},
+    registrarApi: {
+      accounts: {
+        porkbun: { apiKey: "pk-test-key", apiSecret: "pk-test-secret" },
+      },
+    },
+  });
+  assert.equal(settings.response.status, 200);
+  assert.equal(settings.body.registrarApi.accounts.porkbun.apiKeyConfigured, true);
+  assert.equal(settings.body.registrarApi.accounts.porkbun.apiSecretConfigured, true);
+  assert.equal(settings.body.registrarApi.accounts.porkbun.configured, true);
+  assert.equal(settings.body.registrarApi.accounts.porkbun.apiKey, undefined);
+
+  const checked = await call(`/api/domains/${domainId}/check-registrar-api`, "POST", {});
+  assert.equal(checked.response.status, 200);
+  assert.equal(checked.body.expiryDate, "2028-03-04");
+  assert.equal(checked.body.autoRenew, true);
+  assert.equal(checked.body.renewalPrice, 11.5);
+  assert.equal(checked.body.priceCurrency, "USD");
+  assert.equal(checked.body.domain.expiryDate, "2027-03-04");
+  assert.equal(checked.body.domain.autoRenew, false);
+  assert.equal(checked.body.domain.registrarApiRenewalPrice, 11.5);
+  assert.equal(seenRequests.length, 2);
+  assert.match(seenRequests[0].url, /api\.porkbun\.com/);
+  assert.match(seenRequests[0].options.body, /pk-test-key/);
+  assert.match(seenRequests[1].url, /checkDomain/);
+
+  const applied = await call(`/api/domains/${domainId}/apply-registrar-api`, "POST", {});
+  assert.equal(applied.response.status, 200);
+  assert.equal(applied.body.expiryDate, "2028-03-04");
+  assert.equal(applied.body.autoRenew, true);
+  assert.equal(applied.body.price, 11.5);
+
+  const stored = readStoredData(dataDir);
+  assert.equal(stored.settings.registrarApi.accounts.porkbun.apiKey, "pk-test-key");
+  assert.equal(stored.domains.find((item) => item.id === domainId).registrar_api_expiry_date, "2028-03-04");
+});
+
+test("checks expiry via the Spaceship API with key and secret headers", async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "domain-ledger-spaceship-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const seenRequests = [];
+  const app = createApplication({
+    dataDir,
+    checkIntervalMs: 60_000,
+    authUsername: "test-admin",
+    authPassword: "test-passphrase-long-enough",
+    registrarApiFetcher: async (url, options) => {
+      seenRequests.push({ url, options });
+      const payload = url.endsWith("/pricing")
+        ? {
+          domain: "ship.example",
+          priceClass: "standard",
+          prices: {
+            renew: [{
+              period: { value: 1, unit: "y" },
+              priceInDefaultCurrency: {
+                finalPrice: { amount: "9.99", currency: "USD" },
+                regularPrice: { amount: "9.99", currency: "USD" },
+              },
+            }],
+          },
+        }
+        : {
+          name: "ship.example",
+          autoRenew: true,
+          expirationDate: "2028-06-15T00:00:00.000Z",
+          lifecycleStatus: "registered",
+        };
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(payload),
+      };
+    },
+  });
+  await app.start();
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve, reject) => app.server.close((error) => error ? reject(error) : resolve())));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const loginResponse = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: baseUrl },
+    body: JSON.stringify({ username: "test-admin", password: "test-passphrase-long-enough" }),
+  });
+  assert.equal(loginResponse.status, 200);
+  const cookie = loginResponse.headers.get("set-cookie").split(";")[0];
+  async function call(pathname, method = "GET", body) {
+    const response = await fetch(`${baseUrl}${pathname}`, {
+      method,
+      headers: { cookie, origin: baseUrl, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const result = response.headers.get("content-type")?.includes("application/json")
+      ? await response.json()
+      : await response.text();
+    return { response, body: result };
+  }
+
+  const created = await call("/api/domains", "POST", {
+    name: "ship.example",
+    expiryDate: "2027-06-15",
+    price: 10,
+    registrar: "Spaceship",
+    autoRenew: false,
+    sslMonitoringEnabled: false,
+  });
+  assert.equal(created.response.status, 201);
+  assert.equal(created.body.renewalUrl, "https://www.spaceship.com/application/domain-list-application/");
+  const domainId = created.body.id;
+
+  const settings = await call("/api/settings", "PUT", {
+    reminders: [30],
+    currency: "USD",
+    email: {},
+    telegram: {},
+    registrarApi: {
+      accounts: {
+        spaceship: { apiKey: "sp-test-key", apiSecret: "sp-test-secret" },
+      },
+    },
+  });
+  assert.equal(settings.response.status, 200);
+  assert.equal(settings.body.registrarApi.accounts.spaceship.apiKeyConfigured, true);
+  assert.equal(settings.body.registrarApi.accounts.spaceship.apiSecretConfigured, true);
+  assert.equal(settings.body.registrarApi.accounts.spaceship.configured, true);
+  assert.equal(settings.body.registrarApi.accounts.spaceship.apiKey, undefined);
+  assert.equal(settings.body.registrarApi.accounts.spaceship.apiSecret, undefined);
+
+  const checked = await call(`/api/domains/${domainId}/check-registrar-api`, "POST", {});
+  assert.equal(checked.response.status, 200);
+  assert.equal(checked.body.expiryDate, "2028-06-15");
+  assert.equal(checked.body.autoRenew, true);
+  assert.equal(checked.body.renewalPrice, 9.99);
+  assert.equal(checked.body.domain.expiryDate, "2027-06-15");
+  assert.equal(seenRequests.length, 2);
+  assert.equal(seenRequests[0].url, "https://spaceship.dev/api/v1/domains/ship.example");
+  assert.equal(seenRequests[0].options.headers["x-api-key"], "sp-test-key");
+  assert.equal(seenRequests[0].options.headers["x-api-secret"], "sp-test-secret");
+  assert.equal(seenRequests[1].url, "https://spaceship.dev/api/v1/domains/ship.example/pricing");
+
+  const applied = await call(`/api/domains/${domainId}/apply-registrar-api`, "POST", {});
+  assert.equal(applied.response.status, 200);
+  assert.equal(applied.body.expiryDate, "2028-06-15");
+  assert.equal(applied.body.autoRenew, true);
+  assert.equal(applied.body.price, 9.99);
+});
+
+test("checks expiry, pricing, and renewal via the InternetBS API", async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "domain-ledger-internetbs-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const seenRequests = [];
+  const app = createApplication({
+    dataDir,
+    checkIntervalMs: 60_000,
+    authUsername: "test-admin",
+    authPassword: "test-passphrase-long-enough",
+    registrarApiFetcher: async (url, options) => {
+      seenRequests.push({ url, options });
+      let payload;
+      if (url.endsWith("Domain/Info")) {
+        payload = { status: "SUCCESS", domain: "ibs.example", paiduntil: "2028/09/10", domainstatus: "ACTIVE" };
+      } else if (url.endsWith("Account/PriceList/Get")) {
+        payload = {
+          status: "SUCCESS",
+          product_0_tld: "com", product_0_renewal: "10.25", product_0_currency: "USD",
+          product_1_tld: "example", product_1_renewal: "8.50", product_1_currency: "USD",
+        };
+      } else if (url.endsWith("Domain/Renew")) {
+        payload = { status: "SUCCESS", product: [{ newexpiration: "2029-09-10" }] };
+      } else {
+        payload = { status: "FAILURE", message: "unknown command" };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
+    },
+  });
+  await app.start();
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve, reject) => app.server.close((error) => error ? reject(error) : resolve())));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const loginResponse = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: baseUrl },
+    body: JSON.stringify({ username: "test-admin", password: "test-passphrase-long-enough" }),
+  });
+  assert.equal(loginResponse.status, 200);
+  const cookie = loginResponse.headers.get("set-cookie").split(";")[0];
+  async function call(pathname, method = "GET", body) {
+    const response = await fetch(`${baseUrl}${pathname}`, {
+      method,
+      headers: { cookie, origin: baseUrl, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const result = response.headers.get("content-type")?.includes("application/json")
+      ? await response.json()
+      : await response.text();
+    return { response, body: result };
+  }
+
+  const created = await call("/api/domains", "POST", {
+    name: "ibs.example",
+    expiryDate: "2027-09-10",
+    price: 10,
+    registrar: "InternetBS",
+    sslMonitoringEnabled: false,
+  });
+  assert.equal(created.response.status, 201);
+  const domainId = created.body.id;
+
+  const settings = await call("/api/settings", "PUT", {
+    reminders: [30],
+    currency: "USD",
+    email: {},
+    telegram: {},
+    registrarApi: {
+      accounts: {
+        internetbs: { apiKey: "ibs-test-key", apiSecret: "ibs-test-password" },
+      },
+    },
+  });
+  assert.equal(settings.response.status, 200);
+  assert.equal(settings.body.registrarApi.accounts.internetbs.apiKeyConfigured, true);
+  assert.equal(settings.body.registrarApi.accounts.internetbs.apiSecretConfigured, true);
+  assert.equal(settings.body.registrarApi.accounts.internetbs.configured, true);
+  assert.equal(settings.body.registrarApi.accounts.internetbs.apiKey, undefined);
+  assert.equal(settings.body.registrarApi.accounts.internetbs.apiSecret, undefined);
+
+  const checked = await call(`/api/domains/${domainId}/check-registrar-api`, "POST", {});
+  assert.equal(checked.response.status, 200);
+  assert.equal(checked.body.expiryDate, "2028-09-10");
+  assert.equal(checked.body.renewalPrice, 8.5);
+  assert.equal(checked.body.priceCurrency, "USD");
+  assert.equal(seenRequests.length, 2);
+  assert.equal(seenRequests[0].url, "https://api.internet.bs/Domain/Info");
+  assert.match(seenRequests[0].options.body, /ApiKey=ibs-test-key/);
+  assert.match(seenRequests[0].options.body, /Domain=ibs\.example/);
+  assert.equal(seenRequests[1].url, "https://api.internet.bs/Account/PriceList/Get");
+
+  const applied = await call(`/api/domains/${domainId}/apply-registrar-api`, "POST", {});
+  assert.equal(applied.response.status, 200);
+  assert.equal(applied.body.expiryDate, "2028-09-10");
+  assert.equal(applied.body.price, 8.5);
+
+  const renewed = await call(`/api/domains/${domainId}/registrar-api-renew`, "POST", { years: 1 });
+  assert.equal(renewed.response.status, 200);
+  assert.equal(renewed.body.newExpiryDate, "2029-09-10");
+  assert.equal(renewed.body.domain.expiryDate, "2029-09-10");
+  assert.equal(renewed.body.domain.renewalHistory.length, 1);
+  assert.match(renewed.body.domain.renewalHistory[0].note, /InternetBS API/);
+  const renewRequest = seenRequests.find((item) => item.url.endsWith("Domain/Renew"));
+  assert.match(renewRequest.options.body, /Period=1Y/);
+  assert.match(renewRequest.options.body, /currentexpiration=2028-09-10/);
+
+  const toggle = await call(`/api/domains/${domainId}/registrar-api-autorenew`, "POST", { enabled: true });
+  assert.equal(toggle.response.status, 422);
+  assert.match(toggle.body.error, /does not offer an auto-renew toggle/);
+});
+
+test("toggles auto-renew and renews via the Porkbun API", async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "domain-ledger-porkbun-actions-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const seenRequests = [];
+  const app = createApplication({
+    dataDir,
+    checkIntervalMs: 60_000,
+    authUsername: "test-admin",
+    authPassword: "test-passphrase-long-enough",
+    registrarApiFetcher: async (url, options) => {
+      seenRequests.push({ url, options });
+      let payload;
+      if (url.includes("checkDomain")) {
+        payload = { status: "SUCCESS", response: { avail: "no", additional: { renewal: { price: "11.50" } } } };
+      } else if (url.includes("domain/renew/")) {
+        payload = { status: "SUCCESS", domain: "pb.example", expirationDate: "2028-05-01", cost: 1150, orderId: 42 };
+      } else if (url.includes("updateAutoRenew")) {
+        payload = { status: "SUCCESS", results: { "pb.example": { status: "SUCCESS", message: "ok" } } };
+      } else {
+        payload = { status: "SUCCESS", domains: [{ domain: "pb.example", expiryDate: "2027-05-01", autoRenew: false }] };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
+    },
+  });
+  await app.start();
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve, reject) => app.server.close((error) => error ? reject(error) : resolve())));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const loginResponse = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: baseUrl },
+    body: JSON.stringify({ username: "test-admin", password: "test-passphrase-long-enough" }),
+  });
+  assert.equal(loginResponse.status, 200);
+  const cookie = loginResponse.headers.get("set-cookie").split(";")[0];
+  async function call(pathname, method = "GET", body) {
+    const response = await fetch(`${baseUrl}${pathname}`, {
+      method,
+      headers: { cookie, origin: baseUrl, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const result = response.headers.get("content-type")?.includes("application/json")
+      ? await response.json()
+      : await response.text();
+    return { response, body: result };
+  }
+
+  const created = await call("/api/domains", "POST", {
+    name: "pb.example",
+    expiryDate: "2027-05-01",
+    price: 11.5,
+    registrar: "Porkbun",
+    autoRenew: false,
+    sslMonitoringEnabled: false,
+  });
+  assert.equal(created.response.status, 201);
+  const domainId = created.body.id;
+
+  await call("/api/settings", "PUT", {
+    reminders: [30],
+    currency: "USD",
+    email: {},
+    telegram: {},
+    registrarApi: {
+      accounts: {
+        porkbun: { apiKey: "pk-test-key", apiSecret: "pk-test-secret" },
+      },
+    },
+  });
+
+  const toggled = await call(`/api/domains/${domainId}/registrar-api-autorenew`, "POST", { enabled: true });
+  assert.equal(toggled.response.status, 200);
+  assert.equal(toggled.body.autoRenew, true);
+  assert.equal(toggled.body.domain.autoRenew, true);
+  const toggleRequest = seenRequests.find((item) => item.url.includes("updateAutoRenew"));
+  assert.match(toggleRequest.options.body, /"status":"on"/);
+
+  const renewed = await call(`/api/domains/${domainId}/registrar-api-renew`, "POST", { years: 1 });
+  assert.equal(renewed.response.status, 200);
+  assert.equal(renewed.body.newExpiryDate, "2028-05-01");
+  assert.equal(renewed.body.cost, 11.5);
+  assert.equal(renewed.body.domain.expiryDate, "2028-05-01");
+  assert.equal(renewed.body.domain.renewalHistory.length, 1);
+  assert.equal(renewed.body.domain.renewalHistory[0].previousExpiryDate, "2027-05-01");
+  const renewRequest = seenRequests.find((item) => item.url.includes("domain/renew/"));
+  assert.match(renewRequest.options.body, /"cost":1150/);
+
+  const badYears = await call(`/api/domains/${domainId}/registrar-api-renew`, "POST", { years: 99 });
+  assert.equal(badYears.response.status, 400);
+});
+
+test("syncs expiry, auto-renew, and renewal price for all API-backed domains", async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "domain-ledger-sync-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const app = createApplication({
+    dataDir,
+    checkIntervalMs: 60_000,
+    authUsername: "test-admin",
+    authPassword: "test-passphrase-long-enough",
+    registrarApiFetcher: async (url) => {
+      let payload;
+      if (url.includes("checkDomain")) {
+        payload = { status: "SUCCESS", response: { avail: "no", additional: { renewal: { price: "13.25" } } } };
+      } else if (url.includes("listAll")) {
+        payload = { status: "SUCCESS", domains: [{ domain: "sync.example", expiryDate: "2028-01-20", autoRenew: true }] };
+      } else {
+        payload = { status: "SUCCESS", domains: [] };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
+    },
+  });
+  await app.start();
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve, reject) => app.server.close((error) => error ? reject(error) : resolve())));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  const loginResponse = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: baseUrl },
+    body: JSON.stringify({ username: "test-admin", password: "test-passphrase-long-enough" }),
+  });
+  assert.equal(loginResponse.status, 200);
+  const cookie = loginResponse.headers.get("set-cookie").split(";")[0];
+  async function call(pathname, method = "GET", body) {
+    const response = await fetch(`${baseUrl}${pathname}`, {
+      method,
+      headers: { cookie, origin: baseUrl, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const result = response.headers.get("content-type")?.includes("application/json")
+      ? await response.json()
+      : await response.text();
+    return { response, body: result };
+  }
+
+  const syncedDomain = await call("/api/domains", "POST", {
+    name: "sync.example",
+    expiryDate: "2027-01-20",
+    price: 10,
+    registrar: "Porkbun",
+    autoRenew: false,
+    sslMonitoringEnabled: false,
+  });
+  assert.equal(syncedDomain.response.status, 201);
+  const manualDomain = await call("/api/domains", "POST", {
+    name: "manual.example",
+    expiryDate: "2027-02-01",
+    price: 9,
+    registrar: "GoDaddy",
+    sslMonitoringEnabled: false,
+  });
+  assert.equal(manualDomain.response.status, 201);
+  const noRegistrarDomain = await call("/api/domains", "POST", {
+    name: "noreg.example",
+    expiryDate: "2027-03-01",
+    price: 5,
+    sslMonitoringEnabled: false,
+  });
+  assert.equal(noRegistrarDomain.response.status, 201);
+
+  await call("/api/settings", "PUT", {
+    reminders: [30],
+    currency: "USD",
+    email: {},
+    telegram: {},
+    registrarApi: {
+      accounts: {
+        porkbun: { apiKey: "pk-test-key", apiSecret: "pk-test-secret" },
+      },
+    },
+  });
+
+  const sync = await call("/api/domains/sync-registrar-api", "POST", {});
+  assert.equal(sync.response.status, 200);
+  assert.equal(sync.body.synced, 1);
+  assert.equal(sync.body.pricesUpdated, 1);
+  assert.equal(sync.body.expiriesUpdated, 1);
+  assert.equal(sync.body.skipped, 1);
+  assert.equal(sync.body.skippedNoRegistrar, 1);
+  assert.equal(sync.body.failed, 0);
+
+  const single = await call(`/api/domains/${syncedDomain.body.id}/sync-registrar-api`, "POST", {});
+  assert.equal(single.response.status, 200);
+  assert.deepEqual(single.body.changed, []);
+  assert.equal(single.body.renewalPrice, 13.25);
+
+  const noRegistrarSync = await call(`/api/domains/${noRegistrarDomain.body.id}/sync-registrar-api`, "POST", {});
+  assert.equal(noRegistrarSync.response.status, 422);
+  assert.match(noRegistrarSync.body.error, /Set a registrar/);
+
+  const state = await call("/api/state");
+  const updated = state.body.domains.find((item) => item.name === "sync.example");
+  assert.equal(updated.expiryDate, "2028-01-20");
+  assert.equal(updated.autoRenew, true);
+  assert.equal(updated.price, 13.25);
+  const untouched = state.body.domains.find((item) => item.name === "manual.example");
+  assert.equal(untouched.price, 9);
+  assert.equal(untouched.expiryDate, "2027-02-01");
 });
